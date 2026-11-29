@@ -1,0 +1,407 @@
+use crate::output::{artists_line, fmt_duration};
+use crate::tui::app::{App, DeviceLoginState};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    Frame,
+};
+use std::time::Instant;
+
+const ACCENT: Color = Color::Cyan;
+const HEART_PINK: Color = Color::Rgb(255, 85, 130);
+
+pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    let input_border = if app.search_input_focused {
+        ACCENT
+    } else {
+        Color::DarkGray
+    };
+    let cursor = if app.search_input_focused { "▌" } else { "" };
+    let input_block = Block::default()
+        .title(if app.search_input_focused {
+            " 🔍 Search Tracks (Enter to search · Tab/↓ for results · Esc back) "
+        } else {
+            " 🔍 Search Tracks (Press / or Tab to edit query) "
+        })
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(input_border));
+
+    let input = Paragraph::new(format!("{}{cursor}", app.search_query))
+        .style(Style::default().fg(Color::White))
+        .block(input_block);
+    f.render_widget(input, chunks[0]);
+
+    let res_title = if app.search_loading {
+        " Results (Searching…) ".to_string()
+    } else {
+        format!(
+            " Results ({}) · [Enter] Play  [A] Queue  [a] +Playlist  [l] Like ",
+            app.search_results.len()
+        )
+    };
+    let res_block = Block::default()
+        .title(res_title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if !app.search_input_focused {
+            ACCENT
+        } else {
+            Color::DarkGray
+        }));
+
+    if app.search_results.is_empty() {
+        let msg = if app.search_loading {
+            "Searching TIDAL catalog…"
+        } else if !app.is_logged_in() {
+            "Sign in via Account & Login [6] to search TIDAL."
+        } else {
+            "Type a song or artist above and press Enter."
+        };
+        let p = Paragraph::new(msg)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(res_block);
+        f.render_widget(p, chunks[1]);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .search_results
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let heart = if app.liked_ids.contains(&t.id) {
+                Span::styled("♥ ", Style::default().fg(HEART_PINK))
+            } else {
+                Span::raw("  ")
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
+                heart,
+                Span::styled(
+                    t.title.clone(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
+                Span::styled(artists_line(&t.artists), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!(" · {} [{}]", t.album.title, fmt_duration(t.duration)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    if !app.search_input_focused {
+        state.select(Some(app.search_selected));
+    }
+
+    let list = List::new(items)
+        .block(res_block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(24, 52, 66))
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, chunks[1], &mut state);
+}
+
+pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
+    let title = if app.liked_tracks_loading {
+        " ♥ Liked Songs (Loading…) ".to_string()
+    } else {
+        format!(
+            " ♥ Liked Songs ({}) · [Enter] Play  [P] Play All  [a] +Playlist  [l/d] Unlike  [r] Refresh ",
+            app.liked_tracks.len()
+        )
+    };
+    let block = Block::default()
+        .title(title)
+        .title_style(Style::default().fg(HEART_PINK).add_modifier(Modifier::BOLD))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(HEART_PINK));
+
+    if !app.is_logged_in() {
+        let p = Paragraph::new("Sign in via Account & Login [6] to view your Liked Songs.")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block);
+        f.render_widget(p, area);
+        return;
+    }
+
+    if app.liked_tracks.is_empty() {
+        let msg = if app.liked_tracks_loading {
+            "Fetching your Liked Songs…"
+        } else {
+            "No favorite tracks found."
+        };
+        let p = Paragraph::new(msg)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block);
+        f.render_widget(p, area);
+        return;
+    }
+
+    let current_id = app.player.current_track().map(|t| t.track_id);
+    let items: Vec<ListItem> = app
+        .liked_tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let playing = current_id == Some(t.id);
+            let marker = if playing {
+                Span::styled("▶ ", Style::default().fg(Color::Green))
+            } else {
+                Span::styled(format!("{:>3}. ", i + 1), Style::default().fg(Color::DarkGray))
+            };
+            ListItem::new(Line::from(vec![
+                marker,
+                Span::styled("♥ ", Style::default().fg(HEART_PINK)),
+                Span::styled(
+                    t.title.clone(),
+                    Style::default()
+                        .fg(if playing { Color::Green } else { Color::White })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
+                Span::styled(artists_line(&t.artists), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!("  [{}]", fmt_duration(t.duration)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    state.select(Some(app.liked_selected));
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(50, 24, 38))
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+pub fn render_queue(f: &mut Frame, app: &App, area: Rect) {
+    let title = format!(
+        " ≡ Playback Queue ({} tracks) · [Enter] Jump & Open Player  [n/p] Next/Prev  [s] Stop ",
+        app.player.queue.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+
+    if app.player.queue.is_empty() {
+        let p = Paragraph::new("Queue is empty. Play a track, album, or playlist to populate it.")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block);
+        f.render_widget(p, area);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .player
+        .queue
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let is_current = app.player.queue_index == Some(i);
+            let marker = if is_current {
+                Span::styled("▶ ", Style::default().fg(Color::Green))
+            } else {
+                Span::styled(format!("{:>3}. ", i + 1), Style::default().fg(Color::DarkGray))
+            };
+            let heart = if app.liked_ids.contains(&item.track_id) {
+                Span::styled("♥ ", Style::default().fg(HEART_PINK))
+            } else {
+                Span::raw("  ")
+            };
+            ListItem::new(Line::from(vec![
+                marker,
+                heart,
+                Span::styled(
+                    item.title.clone(),
+                    Style::default()
+                        .fg(if is_current { Color::Green } else { Color::White })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
+                Span::styled(item.artist.clone(), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!("  [{}]", fmt_duration(item.duration)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    state.select(Some(app.queue_selected));
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(24, 52, 66))
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" ⚙ TIDAL Account & OAuth2 Device Flow Login ")
+        .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = vec![Line::from("")];
+
+    if let Some(auth) = &app.auth {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " ● LOGGED IN ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                auth.username.as_deref().unwrap_or("<unknown>"),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("User ID: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(auth.user_id.to_string(), Style::default().fg(Color::White)),
+        ]));
+        if let Some(email) = &auth.email {
+            lines.push(Line::from(vec![
+                Span::styled("Email:   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(email.clone(), Style::default().fg(Color::White)),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("Country: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                auth.country_code.as_deref().unwrap_or("?"),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("[Enter / L]", Style::default().fg(ACCENT)),
+            Span::raw(" Re-authenticate via Device Flow    "),
+            Span::styled("[o]", Style::default().fg(Color::Red)),
+            Span::raw(" Log out (delete tokens.json)"),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Not logged in to TIDAL.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Uses the same TIDAL OAuth2 Device Flow as `termitide auth login`:",
+        ));
+        lines.push(Line::from(
+            "opens your browser with a one-time code, stores tokens with 0600 permissions,",
+        ));
+        lines.push(Line::from("and refreshes tokens automatically."));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                " Press [Enter] or [L] to start Device Flow Login ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+
+    match &app.device_login {
+        DeviceLoginState::Idle => {}
+        DeviceLoginState::Starting => {
+            lines.push(Line::from(Span::styled(
+                "Requesting device authorization code from TIDAL…",
+                Style::default().fg(ACCENT),
+            )));
+        }
+        DeviceLoginState::WaitingForBrowser {
+            url,
+            user_code,
+            expires_at,
+        } => {
+            let secs_left = expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            lines.push(Line::from(Span::styled(
+                "─── Authorize in your browser ───",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(vec![
+                Span::styled("Visit URL:   ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    url.clone(),
+                    Style::default()
+                        .fg(ACCENT)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("Device Code: ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!("  {user_code}  "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("Waiting for authorization… ({secs_left}s remaining)"),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        DeviceLoginState::Failed(err) => {
+            lines.push(Line::from(Span::styled(
+                format!("Last login attempt failed: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+
+    let p = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, inner);
+}

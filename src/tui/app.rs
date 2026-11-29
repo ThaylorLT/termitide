@@ -1,0 +1,1948 @@
+use crate::api;
+use crate::auth::{self, StoredAuth};
+use crate::commands::playlist::fresh_etag;
+use crate::config::Config;
+use crate::lyrics::{self, LyricsData};
+use crate::output::artists_line;
+use crate::player::{
+    self,
+    ipc::{self, PlayerClient, PlayerSnapshot},
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tidalrs::{AudioQuality, Playlist, ResourceType, SearchQuery, Track};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    MainMenu,
+    Player,
+    Playlists,
+    Search,
+    LikedSongs,
+    Queue,
+    Account,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistPane {
+    List,
+    Tracks,
+}
+
+#[derive(Debug, Clone)]
+pub enum LyricsState {
+    Idle,
+    Loading(u64),
+    Loaded(LyricsData),
+    NotFound(u64),
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceLoginState {
+    Idle,
+    Starting,
+    WaitingForBrowser {
+        url: String,
+        user_code: String,
+        expires_at: Instant,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    CreatePlaylist {
+        title: String,
+        description: String,
+        active_field: usize, // 0 = title, 1 = description
+    },
+    EditPlaylist {
+        uuid: String,
+        title: String,
+        description: String,
+        active_field: usize,
+    },
+    ConfirmDeletePlaylist {
+        uuid: String,
+        title: String,
+    },
+    AddTrackSearch {
+        playlist_uuid: String,
+        playlist_title: String,
+        query: String,
+        results: Vec<Track>,
+        selected: usize,
+        searching: bool,
+        input_focused: bool,
+    },
+    PickPlaylistForTrack {
+        track_id: u64,
+        track_title: String,
+        selected: usize,
+    },
+}
+
+/// Messages sent from background async tasks back to the TUI state machine.
+pub enum BgEvent {
+    PlayerSnapshot(PlayerSnapshot),
+    LyricsLoaded {
+        track_id: u64,
+        result: Option<LyricsData>,
+    },
+    FavoriteIdsLoaded(Result<HashSet<u64>, String>),
+    FavoriteTracksLoaded(Result<Vec<Track>, String>),
+    PlaylistsLoaded(Result<Vec<Playlist>, String>),
+    PlaylistTracksLoaded {
+        uuid: String,
+        result: Result<Vec<Track>, String>,
+    },
+    SearchCompleted(Result<Vec<Track>, String>),
+    AddTrackSearchCompleted(Result<Vec<Track>, String>),
+    LikeToggled {
+        track_id: u64,
+        now_liked: bool,
+        result: Result<(), String>,
+    },
+    PlaylistCreated(Result<Playlist, String>),
+    PlaylistEdited(Result<String, String>),
+    PlaylistDeleted(Result<String, String>),
+    TrackAddedToPlaylist {
+        playlist_uuid: String,
+        result: Result<String, String>,
+    },
+    TrackRemovedFromPlaylist {
+        playlist_uuid: String,
+        result: Result<String, String>,
+    },
+    PlaybackStarted(Result<String, String>),
+    DeviceFlowStarted(Result<(String, String, u64), String>),
+    DeviceFlowFinished(Result<StoredAuth, String>),
+}
+
+pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
+    (
+        "Player Window",
+        "Now playing, synced lyrics, play progression, liked status & controls",
+        Screen::Player,
+    ),
+    (
+        "Playlists",
+        "Browse playlists, create/edit/delete, add or remove tracks & play",
+        Screen::Playlists,
+    ),
+    (
+        "Search TIDAL",
+        "Search tracks across TIDAL, play immediately, queue or add to playlist",
+        Screen::Search,
+    ),
+    (
+        "Liked Songs",
+        "View and play your favorite tracks or toggle likes",
+        Screen::LikedSongs,
+    ),
+    (
+        "Playback Queue",
+        "Inspect the active playback queue and jump to any track",
+        Screen::Queue,
+    ),
+    (
+        "Account & Login",
+        "Sign in via TIDAL OAuth2 device flow, check session or log out",
+        Screen::Account,
+    ),
+];
+
+pub struct App {
+    pub config: Config,
+    pub quality: AudioQuality,
+    pub quality_label: &'static str,
+    pub tx: mpsc::UnboundedSender<BgEvent>,
+
+    pub should_quit: bool,
+    pub screen: Screen,
+    pub menu_index: usize,
+    pub modal: Option<Modal>,
+
+    // Auth state
+    pub auth: Option<StoredAuth>,
+    pub device_login: DeviceLoginState,
+
+    // Player & Lyrics state
+    pub player: PlayerSnapshot,
+    pub lyrics: LyricsState,
+    pub lyrics_scroll: usize,
+    pub lyrics_auto_scroll: bool,
+    pub queue_selected: usize,
+
+    // Liked songs state
+    pub liked_ids: HashSet<u64>,
+    pub liked_loaded: bool,
+    pub liked_tracks: Vec<Track>,
+    pub liked_tracks_loading: bool,
+    pub liked_selected: usize,
+
+    // Playlists state
+    pub playlists: Vec<Playlist>,
+    pub playlists_loading: bool,
+    pub playlist_selected: usize,
+    pub playlist_pane: PlaylistPane,
+    pub loaded_playlist_uuid: Option<String>,
+    pub playlist_tracks: Vec<Track>,
+    pub playlist_tracks_loading: bool,
+    pub playlist_track_selected: usize,
+
+    // Search state
+    pub search_query: String,
+    pub search_input_focused: bool,
+    pub search_results: Vec<Track>,
+    pub search_loading: bool,
+    pub search_selected: usize,
+
+    // Toast / busy indicator
+    pub status_msg: Option<(String, bool, Instant)>,
+    pub tick_count: u64,
+}
+
+impl App {
+    pub fn new(
+        config: Config,
+        quality: AudioQuality,
+        quality_label: &'static str,
+        initial_screen: Screen,
+        tx: mpsc::UnboundedSender<BgEvent>,
+    ) -> Self {
+        let stored_auth = auth::load().ok().flatten();
+        PlayerClient::stop_stale_daemon();
+        let initial_player = ipc::poll_snapshot();
+        let mut app = Self {
+            config,
+            quality,
+            quality_label,
+            tx,
+            should_quit: false,
+            screen: initial_screen,
+            menu_index: match initial_screen {
+                Screen::Player => 0,
+                Screen::Playlists => 1,
+                Screen::Search => 2,
+                Screen::LikedSongs => 3,
+                Screen::Queue => 4,
+                Screen::Account => 5,
+                Screen::MainMenu => 0,
+            },
+            modal: None,
+            auth: stored_auth,
+            device_login: DeviceLoginState::Idle,
+            player: initial_player,
+            lyrics: LyricsState::Idle,
+            lyrics_scroll: 0,
+            lyrics_auto_scroll: true,
+            queue_selected: 0,
+            liked_ids: HashSet::new(),
+            liked_loaded: false,
+            liked_tracks: Vec::new(),
+            liked_tracks_loading: false,
+            liked_selected: 0,
+            playlists: Vec::new(),
+            playlists_loading: false,
+            playlist_selected: 0,
+            playlist_pane: PlaylistPane::List,
+            loaded_playlist_uuid: None,
+            playlist_tracks: Vec::new(),
+            playlist_tracks_loading: false,
+            playlist_track_selected: 0,
+            search_query: String::new(),
+            search_input_focused: true,
+            search_results: Vec::new(),
+            search_loading: false,
+            search_selected: 0,
+            status_msg: None,
+            tick_count: 0,
+        };
+
+        if app.auth.is_some() {
+            app.spawn_load_favorite_ids();
+            app.spawn_load_playlists();
+            if initial_screen == Screen::LikedSongs {
+                app.spawn_load_favorite_tracks();
+            }
+        }
+        app.maybe_trigger_lyrics_fetch();
+        app
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    pub fn is_track_liked(&self, track_id: u64) -> Option<bool> {
+        if !self.is_logged_in() {
+            return None;
+        }
+        if !self.liked_loaded {
+            return None;
+        }
+        Some(self.liked_ids.contains(&track_id))
+    }
+
+    pub fn set_info(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), false, Instant::now() + Duration::from_secs(5)));
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), true, Instant::now() + Duration::from_secs(7)));
+    }
+
+    pub fn on_tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+        if let Some((_, _, expires)) = &self.status_msg {
+            if Instant::now() >= *expires {
+                self.status_msg = None;
+            }
+        }
+        // Poll the built-in background audio daemon off the main UI thread.
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let snap = ipc::poll_snapshot();
+            let _ = tx.send(BgEvent::PlayerSnapshot(snap));
+        });
+    }
+
+    pub fn handle_bg_event(&mut self, event: BgEvent) {
+        match event {
+            BgEvent::PlayerSnapshot(snap) => {
+                let prev_id = self.player.current_track().map(|t| t.track_id);
+                let new_id = snap.current_track().map(|t| t.track_id);
+                self.player = snap;
+                if prev_id != new_id {
+                    self.lyrics_scroll = 0;
+                    self.lyrics_auto_scroll = true;
+                    self.maybe_trigger_lyrics_fetch();
+                }
+            }
+            BgEvent::LyricsLoaded { track_id, result } => {
+                let current_id = self.player.current_track().map(|t| t.track_id);
+                if current_id == Some(track_id) {
+                    self.lyrics = match result {
+                        Some(data) if !data.is_empty() => LyricsState::Loaded(data),
+                        _ => LyricsState::NotFound(track_id),
+                    };
+                }
+            }
+            BgEvent::FavoriteIdsLoaded(res) => match res {
+                Ok(ids) => {
+                    self.liked_ids = ids;
+                    self.liked_loaded = true;
+                }
+                Err(e) => {
+                    self.set_error(format!("Could not load liked songs: {e}"));
+                }
+            },
+            BgEvent::FavoriteTracksLoaded(res) => {
+                self.liked_tracks_loading = false;
+                match res {
+                    Ok(tracks) => {
+                        for t in &tracks {
+                            self.liked_ids.insert(t.id);
+                        }
+                        self.liked_loaded = true;
+                        self.liked_tracks = tracks;
+                        if self.liked_selected >= self.liked_tracks.len() {
+                            self.liked_selected = self.liked_tracks.len().saturating_sub(1);
+                        }
+                    }
+                    Err(e) => self.set_error(format!("Failed to load liked songs: {e}")),
+                }
+            }
+            BgEvent::PlaylistsLoaded(res) => {
+                self.playlists_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.playlists = list;
+                        if self.playlist_selected >= self.playlists.len() {
+                            self.playlist_selected = self.playlists.len().saturating_sub(1);
+                        }
+                        if let Some(pl) = self.playlists.get(self.playlist_selected) {
+                            let uuid = pl.uuid.clone();
+                            if self.loaded_playlist_uuid.as_deref() != Some(uuid.as_str()) {
+                                self.spawn_load_playlist_tracks(uuid);
+                            }
+                        } else {
+                            self.loaded_playlist_uuid = None;
+                            self.playlist_tracks.clear();
+                        }
+                    }
+                    Err(e) => self.set_error(format!("Failed to load playlists: {e}")),
+                }
+            }
+            BgEvent::PlaylistTracksLoaded { uuid, result } => {
+                if self.loaded_playlist_uuid.as_deref() == Some(uuid.as_str()) {
+                    self.playlist_tracks_loading = false;
+                    match result {
+                        Ok(tracks) => {
+                            self.playlist_tracks = tracks;
+                            if self.playlist_track_selected >= self.playlist_tracks.len() {
+                                self.playlist_track_selected =
+                                    self.playlist_tracks.len().saturating_sub(1);
+                            }
+                        }
+                        Err(e) => self.set_error(format!("Failed to load playlist tracks: {e}")),
+                    }
+                }
+            }
+            BgEvent::SearchCompleted(res) => {
+                self.search_loading = false;
+                match res {
+                    Ok(tracks) => {
+                        let count = tracks.len();
+                        self.search_results = tracks;
+                        self.search_selected = 0;
+                        if count > 0 {
+                            self.search_input_focused = false;
+                        } else {
+                            self.set_info("No matching tracks found.");
+                        }
+                    }
+                    Err(e) => self.set_error(format!("Search failed: {e}")),
+                }
+            }
+            BgEvent::AddTrackSearchCompleted(res) => {
+                if let Some(Modal::AddTrackSearch {
+                    results,
+                    selected,
+                    searching,
+                    input_focused,
+                    ..
+                }) = &mut self.modal
+                {
+                    *searching = false;
+                    match res {
+                        Ok(tracks) => {
+                            let has_any = !tracks.is_empty();
+                            *results = tracks;
+                            *selected = 0;
+                            if has_any {
+                                *input_focused = false;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_error(format!("Track search failed: {e}"));
+                        }
+                    }
+                }
+            }
+            BgEvent::LikeToggled {
+                track_id,
+                now_liked,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if now_liked {
+                        self.liked_ids.insert(track_id);
+                        self.set_info("Added to Liked Songs ♥");
+                    } else {
+                        self.liked_ids.remove(&track_id);
+                        self.liked_tracks.retain(|t| t.id != track_id);
+                        if self.liked_selected >= self.liked_tracks.len() {
+                            self.liked_selected = self.liked_tracks.len().saturating_sub(1);
+                        }
+                        self.set_info("Removed from Liked Songs");
+                    }
+                }
+                Err(e) => {
+                    // Revert optimistic change
+                    if now_liked {
+                        self.liked_ids.remove(&track_id);
+                    } else {
+                        self.liked_ids.insert(track_id);
+                    }
+                    self.set_error(format!("Failed to update Liked Songs: {e}"));
+                }
+            },
+            BgEvent::PlaylistCreated(res) => match res {
+                Ok(pl) => {
+                    self.set_info(format!("Created playlist \"{}\"", pl.title));
+                    self.spawn_load_playlists();
+                }
+                Err(e) => self.set_error(format!("Could not create playlist: {e}")),
+            },
+            BgEvent::PlaylistEdited(res) => match res {
+                Ok(title) => {
+                    self.set_info(format!("Updated playlist \"{title}\""));
+                    self.spawn_load_playlists();
+                }
+                Err(e) => self.set_error(format!("Could not update playlist: {e}")),
+            },
+            BgEvent::PlaylistDeleted(res) => match res {
+                Ok(title) => {
+                    self.set_info(format!("Deleted playlist \"{title}\""));
+                    self.loaded_playlist_uuid = None;
+                    self.playlist_tracks.clear();
+                    self.spawn_load_playlists();
+                }
+                Err(e) => self.set_error(format!("Could not delete playlist: {e}")),
+            },
+            BgEvent::TrackAddedToPlaylist {
+                playlist_uuid,
+                result,
+            } => match result {
+                Ok(msg) => {
+                    self.set_info(msg);
+                    self.spawn_load_playlists();
+                    if self.loaded_playlist_uuid.as_deref() == Some(playlist_uuid.as_str()) {
+                        self.spawn_load_playlist_tracks(playlist_uuid);
+                    }
+                }
+                Err(e) => self.set_error(format!("Could not add track: {e}")),
+            },
+            BgEvent::TrackRemovedFromPlaylist {
+                playlist_uuid,
+                result,
+            } => match result {
+                Ok(msg) => {
+                    self.set_info(msg);
+                    self.spawn_load_playlists();
+                    if self.loaded_playlist_uuid.as_deref() == Some(playlist_uuid.as_str()) {
+                        self.spawn_load_playlist_tracks(playlist_uuid);
+                    }
+                }
+                Err(e) => self.set_error(format!("Could not remove track: {e}")),
+            },
+            BgEvent::PlaybackStarted(res) => match res {
+                Ok(msg) => {
+                    self.set_info(msg);
+                    self.on_tick();
+                }
+                Err(e) => self.set_error(format!("Playback error: {e}")),
+            },
+            BgEvent::DeviceFlowStarted(res) => match res {
+                Ok((url, user_code, expires_in)) => {
+                    let _ = open::that_detached(&url);
+                    self.device_login = DeviceLoginState::WaitingForBrowser {
+                        url,
+                        user_code,
+                        expires_at: Instant::now() + Duration::from_secs(expires_in),
+                    };
+                }
+                Err(e) => {
+                    self.device_login = DeviceLoginState::Failed(e.clone());
+                    self.set_error(format!("Login failed: {e}"));
+                }
+            },
+            BgEvent::DeviceFlowFinished(res) => match res {
+                Ok(stored) => {
+                    let name = stored
+                        .username
+                        .clone()
+                        .unwrap_or_else(|| stored.user_id.to_string());
+                    self.auth = Some(stored);
+                    self.device_login = DeviceLoginState::Idle;
+                    self.set_info(format!("Logged in as {name}!"));
+                    self.spawn_load_favorite_ids();
+                    self.spawn_load_playlists();
+                }
+                Err(e) => {
+                    self.device_login = DeviceLoginState::Failed(e.clone());
+                    self.set_error(format!("Login error: {e}"));
+                }
+            },
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        // Ctrl+C always exits cleanly.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        // Modal input takes precedence when open.
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return;
+        }
+
+        // Search input typing mode intercepts printable characters.
+        if self.screen == Screen::Search && self.search_input_focused {
+            self.handle_search_input_key(key);
+            return;
+        }
+
+        // Global shortcuts available on non-typing screens.
+        match key.code {
+            KeyCode::Char('q') => {
+                if self.screen == Screen::MainMenu {
+                    self.should_quit = true;
+                } else {
+                    self.screen = Screen::MainMenu;
+                }
+                return;
+            }
+            KeyCode::Char('Q') => {
+                self.should_quit = true;
+                return;
+            }
+            KeyCode::Char('m') if self.screen != Screen::MainMenu => {
+                self.screen = Screen::MainMenu;
+                return;
+            }
+            KeyCode::Char('w') if self.screen != Screen::Player => {
+                self.open_screen(Screen::Player);
+                return;
+            }
+            KeyCode::Char(' ') => {
+                self.player_toggle_pause();
+                return;
+            }
+            _ => {}
+        }
+
+        match self.screen {
+            Screen::MainMenu => self.handle_main_menu_key(key),
+            Screen::Player => self.handle_player_key(key),
+            Screen::Playlists => self.handle_playlists_key(key),
+            Screen::Search => self.handle_search_results_key(key),
+            Screen::LikedSongs => self.handle_liked_key(key),
+            Screen::Queue => self.handle_queue_key(key),
+            Screen::Account => self.handle_account_key(key),
+        }
+    }
+
+    pub fn open_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        match screen {
+            Screen::Player => {
+                self.maybe_trigger_lyrics_fetch();
+                if self.is_logged_in() && !self.liked_loaded {
+                    self.spawn_load_favorite_ids();
+                }
+            }
+            Screen::Playlists => {
+                if self.is_logged_in() && self.playlists.is_empty() && !self.playlists_loading {
+                    self.spawn_load_playlists();
+                }
+            }
+            Screen::LikedSongs => {
+                if self.is_logged_in()
+                    && self.liked_tracks.is_empty()
+                    && !self.liked_tracks_loading
+                {
+                    self.spawn_load_favorite_tracks();
+                }
+            }
+            Screen::Search => {
+                if self.search_results.is_empty() {
+                    self.search_input_focused = true;
+                }
+            }
+            Screen::Queue => {
+                if let Some(idx) = self.player.queue_index {
+                    self.queue_selected = idx;
+                }
+            }
+            Screen::MainMenu | Screen::Account => {}
+        }
+    }
+
+    fn handle_main_menu_key(&mut self, key: KeyEvent) {
+        let len = MAIN_MENU_ITEMS.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.menu_index = (self.menu_index + len - 1) % len;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.menu_index = (self.menu_index + 1) % len;
+            }
+            KeyCode::Enter => {
+                let target = MAIN_MENU_ITEMS[self.menu_index].2;
+                self.open_screen(target);
+            }
+            KeyCode::Char('1') => self.open_screen(Screen::Player),
+            KeyCode::Char('2') => self.open_screen(Screen::Playlists),
+            KeyCode::Char('3') => self.open_screen(Screen::Search),
+            KeyCode::Char('4') => self.open_screen(Screen::LikedSongs),
+            KeyCode::Char('5') => self.open_screen(Screen::Queue),
+            KeyCode::Char('6') => self.open_screen(Screen::Account),
+            KeyCode::Char('n') => self.player_next(),
+            KeyCode::Char('p') => self.player_prev(),
+            KeyCode::Esc => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn handle_player_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Char('n') | KeyCode::Char('>') => self.player_next(),
+            KeyCode::Char('p') | KeyCode::Char('<') => self.player_prev(),
+            KeyCode::Left => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -15.0
+                } else {
+                    -5.0
+                };
+                self.player_seek_relative(delta);
+            }
+            KeyCode::Right => {
+                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    15.0
+                } else {
+                    5.0
+                };
+                self.player_seek_relative(delta);
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.player_adjust_volume(5),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.player_adjust_volume(-5),
+            KeyCode::Char('s') => self.player_stop(),
+            KeyCode::Char('l') | KeyCode::Char('f') => {
+                if let Some(track) = self.player.current_track().cloned() {
+                    self.spawn_toggle_like(track.track_id);
+                } else {
+                    self.set_info("No track is currently playing.");
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(track) = self.player.current_track().cloned() {
+                    self.open_add_to_playlist_picker(track.track_id, track.title);
+                } else {
+                    self.set_info("No track is currently playing.");
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.lyrics_auto_scroll = false;
+                self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.lyrics_auto_scroll = false;
+                self.lyrics_scroll = self.lyrics_scroll.saturating_add(1);
+            }
+            KeyCode::Char('c') => {
+                self.lyrics_auto_scroll = true;
+                self.set_info("Synced lyrics auto-follow enabled.");
+            }
+            KeyCode::Char('r') => {
+                self.lyrics = LyricsState::Idle;
+                self.maybe_trigger_lyrics_fetch();
+                if self.is_logged_in() {
+                    self.spawn_load_favorite_ids();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_playlists_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h') => {
+                self.playlist_pane = match self.playlist_pane {
+                    PlaylistPane::List => PlaylistPane::Tracks,
+                    PlaylistPane::Tracks => PlaylistPane::List,
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => match self.playlist_pane {
+                PlaylistPane::List => {
+                    if !self.playlists.is_empty() && self.playlist_selected > 0 {
+                        self.playlist_selected -= 1;
+                        self.load_selected_playlist_tracks();
+                    }
+                }
+                PlaylistPane::Tracks => {
+                    self.playlist_track_selected = self.playlist_track_selected.saturating_sub(1);
+                }
+            },
+            KeyCode::Down | KeyCode::Char('j') => match self.playlist_pane {
+                PlaylistPane::List => {
+                    if self.playlist_selected + 1 < self.playlists.len() {
+                        self.playlist_selected += 1;
+                        self.load_selected_playlist_tracks();
+                    }
+                }
+                PlaylistPane::Tracks => {
+                    if self.playlist_track_selected + 1 < self.playlist_tracks.len() {
+                        self.playlist_track_selected += 1;
+                    }
+                }
+            },
+            KeyCode::Enter => match self.playlist_pane {
+                PlaylistPane::List => {
+                    self.playlist_pane = PlaylistPane::Tracks;
+                    self.load_selected_playlist_tracks();
+                }
+                PlaylistPane::Tracks => {
+                    if !self.playlist_tracks.is_empty() {
+                        let tracks = self.playlist_tracks.clone();
+                        let start = self.playlist_track_selected;
+                        self.spawn_play_tracks(tracks, start, true);
+                    }
+                }
+            },
+            KeyCode::Char('P') => {
+                if !self.playlist_tracks.is_empty() {
+                    let tracks = self.playlist_tracks.clone();
+                    self.spawn_play_tracks(tracks, 0, true);
+                } else if let Some(pl) = self.playlists.get(self.playlist_selected) {
+                    let uuid = pl.uuid.clone();
+                    self.spawn_play_playlist_uuid(uuid);
+                }
+            }
+            KeyCode::Char('a') => match self.playlist_pane {
+                PlaylistPane::Tracks => {
+                    if let Some(track) = self.playlist_tracks.get(self.playlist_track_selected) {
+                        self.spawn_append_tracks(vec![track.clone()]);
+                    }
+                }
+                PlaylistPane::List => {
+                    if !self.playlist_tracks.is_empty() {
+                        self.spawn_append_tracks(self.playlist_tracks.clone());
+                    }
+                }
+            },
+            KeyCode::Char('c') => {
+                if !self.require_login_toast() {
+                    return;
+                }
+                self.modal = Some(Modal::CreatePlaylist {
+                    title: String::new(),
+                    description: String::new(),
+                    active_field: 0,
+                });
+            }
+            KeyCode::Char('e') => {
+                if !self.require_login_toast() {
+                    return;
+                }
+                if let Some(pl) = self.playlists.get(self.playlist_selected) {
+                    self.modal = Some(Modal::EditPlaylist {
+                        uuid: pl.uuid.clone(),
+                        title: pl.title.clone(),
+                        description: pl.description.clone(),
+                        active_field: 0,
+                    });
+                }
+            }
+            KeyCode::Char('D') => {
+                if !self.require_login_toast() {
+                    return;
+                }
+                if let Some(pl) = self.playlists.get(self.playlist_selected) {
+                    self.modal = Some(Modal::ConfirmDeletePlaylist {
+                        uuid: pl.uuid.clone(),
+                        title: pl.title.clone(),
+                    });
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('/') => {
+                if !self.require_login_toast() {
+                    return;
+                }
+                if let Some(pl) = self.playlists.get(self.playlist_selected) {
+                    self.modal = Some(Modal::AddTrackSearch {
+                        playlist_uuid: pl.uuid.clone(),
+                        playlist_title: pl.title.clone(),
+                        query: String::new(),
+                        results: Vec::new(),
+                        selected: 0,
+                        searching: false,
+                        input_focused: true,
+                    });
+                }
+            }
+            KeyCode::Char('t') => {
+                if !self.require_login_toast() {
+                    return;
+                }
+                let Some(pl) = self.playlists.get(self.playlist_selected) else {
+                    self.set_info("Select a playlist first.");
+                    return;
+                };
+                let Some(current) = self.player.current_track().cloned() else {
+                    self.set_info("No track is currently playing.");
+                    return;
+                };
+                self.spawn_add_track_to_playlist(
+                    pl.uuid.clone(),
+                    pl.title.clone(),
+                    current.track_id,
+                    current.title,
+                );
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if self.playlist_pane == PlaylistPane::Tracks {
+                    if !self.require_login_toast() {
+                        return;
+                    }
+                    if let (Some(pl), Some(track)) = (
+                        self.playlists.get(self.playlist_selected),
+                        self.playlist_tracks.get(self.playlist_track_selected),
+                    ) {
+                        self.spawn_remove_track_from_playlist(
+                            pl.uuid.clone(),
+                            track.id,
+                            track.title.clone(),
+                        );
+                    }
+                } else {
+                    self.set_info("Press [Shift+D] to delete playlist, or switch to Tracks pane and press [d] to remove a track.");
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Char('f') => {
+                if self.playlist_pane == PlaylistPane::Tracks {
+                    if let Some(track) = self.playlist_tracks.get(self.playlist_track_selected) {
+                        self.spawn_toggle_like(track.id);
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                if self.require_login_toast() {
+                    self.loaded_playlist_uuid = None;
+                    self.spawn_load_playlists();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                if self.search_results.is_empty() {
+                    self.screen = Screen::MainMenu;
+                } else {
+                    self.search_input_focused = false;
+                }
+            }
+            KeyCode::Enter => {
+                let q = self.search_query.trim().to_string();
+                if !q.is_empty() && self.require_login_toast() {
+                    self.spawn_search_tracks(q);
+                }
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if !self.search_results.is_empty() {
+                    self.search_input_focused = false;
+                }
+            }
+            KeyCode::Backspace => {
+                self.search_query.pop();
+            }
+            KeyCode::Char(c) => {
+                self.search_query.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search_results_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Char('/') | KeyCode::Tab => self.search_input_focused = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.search_selected == 0 {
+                    self.search_input_focused = true;
+                } else {
+                    self.search_selected -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.search_selected + 1 < self.search_results.len() {
+                    self.search_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                    self.spawn_play_tracks(vec![track], 0, true);
+                }
+            }
+            KeyCode::Char('A') => {
+                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                    self.spawn_append_tracks(vec![track]);
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                    self.open_add_to_playlist_picker(track.id, track.title);
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Char('f') => {
+                if let Some(track) = self.search_results.get(self.search_selected) {
+                    self.spawn_toggle_like(track.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_liked_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.liked_selected = self.liked_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.liked_selected + 1 < self.liked_tracks.len() {
+                    self.liked_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if !self.liked_tracks.is_empty() {
+                    self.spawn_play_tracks(self.liked_tracks.clone(), self.liked_selected, true);
+                }
+            }
+            KeyCode::Char('P') => {
+                if !self.liked_tracks.is_empty() {
+                    self.spawn_play_tracks(self.liked_tracks.clone(), 0, true);
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(track) = self.liked_tracks.get(self.liked_selected).cloned() {
+                    self.open_add_to_playlist_picker(track.id, track.title);
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Char('f') | KeyCode::Char('d') => {
+                if let Some(track) = self.liked_tracks.get(self.liked_selected) {
+                    self.spawn_toggle_like(track.id);
+                }
+            }
+            KeyCode::Char('r') => {
+                if self.require_login_toast() {
+                    self.spawn_load_favorite_tracks();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_queue_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.queue_selected = self.queue_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.queue_selected + 1 < self.player.queue.len() {
+                    self.queue_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if self.queue_selected < self.player.queue.len() {
+                    if let Ok(mut player) = PlayerClient::connect() {
+                        if let Err(e) = player.jump_to(self.queue_selected) {
+                            self.set_error(format!("Could not jump to track: {e}"));
+                        } else {
+                            self.on_tick();
+                            self.open_screen(Screen::Player);
+                        }
+                    } else {
+                        self.set_error("No active player.");
+                    }
+                }
+            }
+            KeyCode::Char('s') => self.player_stop(),
+            KeyCode::Char('n') => self.player_next(),
+            KeyCode::Char('p') => self.player_prev(),
+            _ => {}
+        }
+    }
+
+    fn handle_account_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Enter | KeyCode::Char('L') => {
+                if matches!(
+                    self.device_login,
+                    DeviceLoginState::Idle | DeviceLoginState::Failed(_)
+                ) {
+                    self.spawn_device_login();
+                }
+            }
+            KeyCode::Char('o') | KeyCode::Char('x') => {
+                if self.is_logged_in() {
+                    match auth::delete() {
+                        Ok(_) => {
+                            self.auth = None;
+                            self.liked_ids.clear();
+                            self.liked_loaded = false;
+                            self.liked_tracks.clear();
+                            self.playlists.clear();
+                            self.playlist_tracks.clear();
+                            self.loaded_playlist_uuid = None;
+                            self.set_info("Logged out; stored credentials deleted.");
+                        }
+                        Err(e) => self.set_error(format!("Logout failed: {e}")),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+
+        match modal {
+            Modal::CreatePlaylist {
+                mut title,
+                mut description,
+                mut active_field,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                    active_field = 1 - active_field;
+                    self.modal = Some(Modal::CreatePlaylist {
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                KeyCode::Enter => {
+                    if title.trim().is_empty() {
+                        self.set_error("Playlist title cannot be empty.");
+                        self.modal = Some(Modal::CreatePlaylist {
+                            title,
+                            description,
+                            active_field: 0,
+                        });
+                    } else {
+                        self.spawn_create_playlist(title.trim().to_string(), description.trim().to_string());
+                    }
+                }
+                KeyCode::Backspace => {
+                    if active_field == 0 {
+                        title.pop();
+                    } else {
+                        description.pop();
+                    }
+                    self.modal = Some(Modal::CreatePlaylist {
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    if active_field == 0 {
+                        title.push(c);
+                    } else {
+                        description.push(c);
+                    }
+                    self.modal = Some(Modal::CreatePlaylist {
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::CreatePlaylist {
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+            },
+            Modal::EditPlaylist {
+                uuid,
+                mut title,
+                mut description,
+                mut active_field,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                    active_field = 1 - active_field;
+                    self.modal = Some(Modal::EditPlaylist {
+                        uuid,
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                KeyCode::Enter => {
+                    if title.trim().is_empty() {
+                        self.set_error("Playlist title cannot be empty.");
+                        self.modal = Some(Modal::EditPlaylist {
+                            uuid,
+                            title,
+                            description,
+                            active_field: 0,
+                        });
+                    } else {
+                        self.spawn_edit_playlist(
+                            uuid,
+                            title.trim().to_string(),
+                            description.trim().to_string(),
+                        );
+                    }
+                }
+                KeyCode::Backspace => {
+                    if active_field == 0 {
+                        title.pop();
+                    } else {
+                        description.pop();
+                    }
+                    self.modal = Some(Modal::EditPlaylist {
+                        uuid,
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    if active_field == 0 {
+                        title.push(c);
+                    } else {
+                        description.push(c);
+                    }
+                    self.modal = Some(Modal::EditPlaylist {
+                        uuid,
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::EditPlaylist {
+                        uuid,
+                        title,
+                        description,
+                        active_field,
+                    });
+                }
+            },
+            Modal::ConfirmDeletePlaylist { uuid, title } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.spawn_delete_playlist(uuid, title);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+                _ => {
+                    self.modal = Some(Modal::ConfirmDeletePlaylist { uuid, title });
+                }
+            },
+            Modal::AddTrackSearch {
+                playlist_uuid,
+                playlist_title,
+                mut query,
+                results,
+                mut selected,
+                mut searching,
+                mut input_focused,
+            } => {
+                if key.code == KeyCode::Esc {
+                    return;
+                }
+                if input_focused {
+                    match key.code {
+                        KeyCode::Enter => {
+                            let trimmed = query.trim().to_string();
+                            if !trimmed.is_empty() {
+                                searching = true;
+                                self.spawn_add_track_search(trimmed);
+                            }
+                        }
+                        KeyCode::Tab | KeyCode::Down => {
+                            if !results.is_empty() {
+                                input_focused = false;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            query.pop();
+                        }
+                        KeyCode::Char(c) => {
+                            query.push(c);
+                        }
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::AddTrackSearch {
+                        playlist_uuid,
+                        playlist_title,
+                        query,
+                        results,
+                        selected,
+                        searching,
+                        input_focused,
+                    });
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::Char('/') => {
+                            input_focused = true;
+                            self.modal = Some(Modal::AddTrackSearch {
+                                playlist_uuid,
+                                playlist_title,
+                                query,
+                                results,
+                                selected,
+                                searching,
+                                input_focused,
+                            });
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if selected == 0 {
+                                input_focused = true;
+                            } else {
+                                selected -= 1;
+                            }
+                            self.modal = Some(Modal::AddTrackSearch {
+                                playlist_uuid,
+                                playlist_title,
+                                query,
+                                results,
+                                selected,
+                                searching,
+                                input_focused,
+                            });
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if selected + 1 < results.len() {
+                                selected += 1;
+                            }
+                            self.modal = Some(Modal::AddTrackSearch {
+                                playlist_uuid,
+                                playlist_title,
+                                query,
+                                results,
+                                selected,
+                                searching,
+                                input_focused,
+                            });
+                        }
+                        KeyCode::Enter => {
+                            if let Some(track) = results.get(selected) {
+                                self.spawn_add_track_to_playlist(
+                                    playlist_uuid,
+                                    playlist_title,
+                                    track.id,
+                                    track.title.clone(),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.modal = Some(Modal::AddTrackSearch {
+                                playlist_uuid,
+                                playlist_title,
+                                query,
+                                results,
+                                selected,
+                                searching,
+                                input_focused,
+                            });
+                        }
+                    }
+                }
+            }
+            Modal::PickPlaylistForTrack {
+                track_id,
+                track_title,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                    self.modal = Some(Modal::PickPlaylistForTrack {
+                        track_id,
+                        track_title,
+                        selected,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if selected + 1 < self.playlists.len() {
+                        selected += 1;
+                    }
+                    self.modal = Some(Modal::PickPlaylistForTrack {
+                        track_id,
+                        track_title,
+                        selected,
+                    });
+                }
+                KeyCode::Enter => {
+                    if let Some(pl) = self.playlists.get(selected) {
+                        self.spawn_add_track_to_playlist(
+                            pl.uuid.clone(),
+                            pl.title.clone(),
+                            track_id,
+                            track_title,
+                        );
+                    }
+                }
+                _ => {
+                    self.modal = Some(Modal::PickPlaylistForTrack {
+                        track_id,
+                        track_title,
+                        selected,
+                    });
+                }
+            },
+        }
+    }
+
+    fn require_login_toast(&mut self) -> bool {
+        if self.is_logged_in() {
+            true
+        } else {
+            self.set_error("Not logged in — open Account & Login (6) to sign in via device flow.");
+            false
+        }
+    }
+
+    fn open_add_to_playlist_picker(&mut self, track_id: u64, track_title: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        if self.playlists.is_empty() && !self.playlists_loading {
+            self.spawn_load_playlists();
+        }
+        self.modal = Some(Modal::PickPlaylistForTrack {
+            track_id,
+            track_title,
+            selected: 0,
+        });
+    }
+
+    fn load_selected_playlist_tracks(&mut self) {
+        if let Some(pl) = self.playlists.get(self.playlist_selected) {
+            let uuid = pl.uuid.clone();
+            if self.loaded_playlist_uuid.as_deref() != Some(uuid.as_str()) {
+                self.spawn_load_playlist_tracks(uuid);
+            }
+        }
+    }
+
+    // --- Direct built-in player controls (identical to CLI controls) ---
+
+    fn player_toggle_pause(&mut self) {
+        match PlayerClient::connect() {
+            Ok(mut p) => {
+                if let Err(e) = p.toggle() {
+                    self.set_error(format!("Pause toggle failed: {e}"));
+                } else {
+                    self.on_tick();
+                }
+            }
+            Err(_) => self.set_info("No active player. Play a track first."),
+        }
+    }
+
+    fn player_next(&mut self) {
+        match PlayerClient::connect() {
+            Ok(mut p) => {
+                if let Err(e) = p.next() {
+                    self.set_error(format!("Next track failed: {e}"));
+                } else {
+                    self.on_tick();
+                }
+            }
+            Err(_) => self.set_info("No active player."),
+        }
+    }
+
+    fn player_prev(&mut self) {
+        match PlayerClient::connect() {
+            Ok(mut p) => {
+                if let Err(e) = p.prev() {
+                    self.set_error(format!("Previous track failed: {e}"));
+                } else {
+                    self.on_tick();
+                }
+            }
+            Err(_) => self.set_info("No active player."),
+        }
+    }
+
+    fn player_seek_relative(&mut self, delta: f64) {
+        match PlayerClient::connect() {
+            Ok(mut p) => {
+                if let Err(e) = p.seek_relative(delta) {
+                    self.set_error(format!("Seek failed: {e}"));
+                } else {
+                    self.on_tick();
+                }
+            }
+            Err(_) => self.set_info("No active player."),
+        }
+    }
+
+    fn player_adjust_volume(&mut self, delta: i16) {
+        match PlayerClient::connect() {
+            Ok(mut p) => {
+                let target = (self.player.volume as i16 + delta).clamp(0, 100) as u8;
+                if let Err(e) = p.set_volume(target) {
+                    self.set_error(format!("Volume change failed: {e}"));
+                } else {
+                    self.player.volume = target;
+                }
+            }
+            Err(_) => self.set_info("No active player."),
+        }
+    }
+
+    fn player_stop(&mut self) {
+        if let Ok(mut p) = PlayerClient::connect() {
+            p.quit();
+            self.player = PlayerSnapshot::default();
+            self.lyrics = LyricsState::Idle;
+            self.set_info("Player stopped.");
+        } else {
+            self.set_info("Player is already stopped.");
+        }
+    }
+
+    // --- Background async workers ---
+
+    pub fn maybe_trigger_lyrics_fetch(&mut self) {
+        let Some(track) = self.player.current_track().cloned() else {
+            self.lyrics = LyricsState::Idle;
+            return;
+        };
+        match &self.lyrics {
+            LyricsState::Loading(id) | LyricsState::NotFound(id) if *id == track.track_id => {
+                return
+            }
+            LyricsState::Loaded(data) if data.track_id == track.track_id => return,
+            _ => {}
+        }
+
+        let track_id = track.track_id;
+        self.lyrics = LyricsState::Loading(track_id);
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = lyrics::fetch_lyrics(
+                &config,
+                track.track_id,
+                &track.title,
+                &track.artist,
+                track.duration,
+            )
+            .await
+            .ok()
+            .flatten();
+            let _ = tx.send(BgEvent::LyricsLoaded { track_id, result });
+        });
+    }
+
+    fn spawn_load_favorite_ids(&self) {
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => api::fetch_favorite_track_ids(&config, &client)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::FavoriteIdsLoaded(res));
+        });
+    }
+
+    fn spawn_load_favorite_tracks(&mut self) {
+        self.liked_tracks_loading = true;
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => client
+                    .favorite_tracks(Some(0), Some(100), None, None)
+                    .await
+                    .map(|p| p.items.into_iter().map(|f| f.item).collect())
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::FavoriteTracksLoaded(res));
+        });
+    }
+
+    fn spawn_load_playlists(&mut self) {
+        self.playlists_loading = true;
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => client
+                    .user_playlists(Some(0), Some(100))
+                    .await
+                    .map(|p| p.items)
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaylistsLoaded(res));
+        });
+    }
+
+    fn spawn_load_playlist_tracks(&mut self, uuid: String) {
+        self.loaded_playlist_uuid = Some(uuid.clone());
+        self.playlist_tracks_loading = true;
+        self.playlist_tracks.clear();
+        self.playlist_track_selected = 0;
+
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => client
+                    .playlist_tracks(&uuid, Some(0), Some(100))
+                    .await
+                    .map(|p| p.items)
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaylistTracksLoaded { uuid, result });
+        });
+    }
+
+    fn spawn_search_tracks(&mut self, query: String) {
+        self.search_loading = true;
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => {
+                    let mut sq = SearchQuery::new(&query);
+                    sq.limit = Some(25);
+                    sq.search_types = Some(vec![ResourceType::Track]);
+                    client
+                        .search(sq)
+                        .await
+                        .map(|r| r.tracks.items)
+                        .map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::SearchCompleted(res));
+        });
+    }
+
+    fn spawn_add_track_search(&self, query: String) {
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => {
+                    let mut sq = SearchQuery::new(&query);
+                    sq.limit = Some(15);
+                    sq.search_types = Some(vec![ResourceType::Track]);
+                    client
+                        .search(sq)
+                        .await
+                        .map(|r| r.tracks.items)
+                        .map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::AddTrackSearchCompleted(res));
+        });
+    }
+
+    fn spawn_toggle_like(&mut self, track_id: u64) {
+        if !self.require_login_toast() {
+            return;
+        }
+        let currently_liked = self.liked_ids.contains(&track_id);
+        let now_liked = !currently_liked;
+        // Optimistic update so the UI feels instant.
+        if now_liked {
+            self.liked_ids.insert(track_id);
+        } else {
+            self.liked_ids.remove(&track_id);
+        }
+
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => {
+                    if now_liked {
+                        client
+                            .add_favorite_track(track_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    } else {
+                        client
+                            .remove_favorite_track(track_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::LikeToggled {
+                track_id,
+                now_liked,
+                result,
+            });
+        });
+    }
+
+    fn spawn_create_playlist(&mut self, title: String, description: String) {
+        self.set_info(format!("Creating playlist \"{title}\"…"));
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => client
+                    .create_playlist(&title, &description)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaylistCreated(res));
+        });
+    }
+
+    fn spawn_edit_playlist(&mut self, uuid: String, title: String, description: String) {
+        self.set_info(format!("Updating playlist \"{title}\"…"));
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = api::edit_playlist(&config, &uuid, &title, &description)
+                .await
+                .map(|()| title)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::PlaylistEdited(res));
+        });
+    }
+
+    fn spawn_delete_playlist(&mut self, uuid: String, title: String) {
+        self.set_info(format!("Deleting playlist \"{title}\"…"));
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = api::delete_playlist(&config, &uuid)
+                .await
+                .map(|()| title)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::PlaylistDeleted(res));
+        });
+    }
+
+    fn spawn_add_track_to_playlist(
+        &mut self,
+        playlist_uuid: String,
+        playlist_title: String,
+        track_id: u64,
+        track_title: String,
+    ) {
+        self.set_info(format!("Adding \"{track_title}\" to \"{playlist_title}\"…"));
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => match fresh_etag(&client, &playlist_uuid).await {
+                    Ok(etag) => client
+                        .add_tracks_to_playlist(&playlist_uuid, &etag, vec![track_id], false)
+                        .await
+                        .map(|()| format!("Added \"{track_title}\" to \"{playlist_title}\""))
+                        .map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::TrackAddedToPlaylist {
+                playlist_uuid,
+                result,
+            });
+        });
+    }
+
+    fn spawn_remove_track_from_playlist(
+        &mut self,
+        playlist_uuid: String,
+        track_id: u64,
+        track_title: String,
+    ) {
+        self.set_info(format!("Removing \"{track_title}\"…"));
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => match fresh_etag(&client, &playlist_uuid).await {
+                    Ok(etag) => client
+                        .remove_track_from_playlist(&playlist_uuid, &etag, track_id)
+                        .await
+                        .map(|()| format!("Removed \"{track_title}\" from playlist"))
+                        .map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::TrackRemovedFromPlaylist {
+                playlist_uuid,
+                result,
+            });
+        });
+    }
+
+    fn spawn_play_tracks(&mut self, tracks: Vec<Track>, start_index: usize, open_player: bool) {
+        if !self.require_login_toast() {
+            return;
+        }
+        let label = tracks
+            .get(start_index)
+            .map(|t| format!("{} — {}", t.title, artists_line(&t.artists)))
+            .unwrap_or_else(|| "tracks".to_string());
+        self.set_info(format!("Starting playback: {label}…"));
+        if open_player {
+            self.open_screen(Screen::Player);
+        }
+
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = player::play_tracks(&tracks, quality, start_index)
+                .map(|metas| {
+                    let idx = start_index.min(metas.len().saturating_sub(1));
+                    let cur = &metas[idx];
+                    format!("Playing: {} — {}", cur.title, cur.artist)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_play_playlist_uuid(&mut self, uuid: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info("Loading playlist for playback…");
+        self.open_screen(Screen::Player);
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match client
+                    .playlist_tracks(&uuid, Some(0), Some(player::MAX_QUEUE as u32))
+                    .await
+                {
+                    Ok(page) => tokio::task::spawn_blocking(move || {
+                        player::play_tracks(&page.items, quality, 0)
+                            .map(|metas| format!("Playing playlist ({} tracks)", metas.len()))
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_append_tracks(&mut self, tracks: Vec<Track>) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Adding {} track(s) to queue…", tracks.len()));
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = player::append_tracks(&tracks, quality)
+                .map(|metas| format!("Queued {} track(s).", metas.len()))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_device_login(&mut self) {
+        self.device_login = DeviceLoginState::Starting;
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let client = api::unauthenticated_client(&config);
+            let device_auth = match client.device_authorization().await {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(BgEvent::DeviceFlowStarted(Err(format!("{e:#}"))));
+                    return;
+                }
+            };
+            let _ = tx.send(BgEvent::DeviceFlowStarted(Ok((
+                device_auth.url.clone(),
+                device_auth.user_code.clone(),
+                device_auth.expires_in,
+            ))));
+
+            let secret = config.client_secret();
+            let deadline = Instant::now() + Duration::from_secs(device_auth.expires_in);
+            let token = loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match client.authorize(&device_auth.device_code, &secret).await {
+                    Ok(token) => break token,
+                    Err(tidalrs::Error::TidalApiError(e)) if e.status == 400 => {
+                        if Instant::now() >= deadline {
+                            let _ = tx.send(BgEvent::DeviceFlowFinished(Err(
+                                "Login code expired before it was authorized.".to_string(),
+                            )));
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::DeviceFlowFinished(Err(format!("{e:#}"))));
+                        return;
+                    }
+                }
+            };
+
+            let Some(authz) = token.authz() else {
+                let _ = tx.send(BgEvent::DeviceFlowFinished(Err(
+                    "TIDAL did not return a refresh token.".to_string(),
+                )));
+                return;
+            };
+            let stored = StoredAuth {
+                access_token: authz.access_token,
+                refresh_token: authz.refresh_token,
+                user_id: authz.user_id,
+                country_code: authz.country_code,
+                username: Some(token.user.username.clone()),
+                email: Some(token.user.email.clone()),
+            };
+            match auth::save(&stored) {
+                Ok(()) => {
+                    let _ = tx.send(BgEvent::DeviceFlowFinished(Ok(stored)));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::DeviceFlowFinished(Err(format!("{e:#}"))));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn main_menu_navigates_to_player_window_and_playlists() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::MainMenu,
+            tx,
+        );
+        assert_eq!(app.screen, Screen::MainMenu);
+        assert_eq!(app.menu_index, 0);
+
+        // Pressing Enter on menu item 0 opens Player Window
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Player);
+
+        // Esc returns to Main Menu
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::MainMenu);
+
+        // Pressing Down + Enter opens Playlists
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.menu_index, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Playlists);
+
+        // Shortcut 'w' opens Player Window from anywhere
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Player);
+    }
+}

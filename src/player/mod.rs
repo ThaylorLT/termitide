@@ -1,0 +1,93 @@
+pub mod decoder;
+pub mod engine;
+pub mod ipc;
+pub mod queue;
+
+use crate::cli::PlayArgs;
+use crate::config;
+use anyhow::{bail, Context, Result};
+use tidalrs::{AudioQuality, ResourceType, SearchQuery, TidalClient, Track};
+
+pub const MAX_QUEUE: usize = 500;
+
+/// Turn play arguments into the list of tracks to queue.
+pub async fn collect_tracks(client: &TidalClient, args: &PlayArgs) -> Result<Vec<Track>> {
+    if let Some(id) = args.track {
+        return Ok(vec![client.track(id).await.context("fetching track")?]);
+    }
+    if let Some(id) = args.album {
+        let tracks = client
+            .album_tracks(id, Some(0), Some(MAX_QUEUE as u32))
+            .await
+            .context("fetching album tracks")?;
+        return Ok(tracks.items);
+    }
+    if let Some(uuid) = &args.playlist {
+        let tracks = client
+            .playlist_tracks(uuid, Some(0), Some(MAX_QUEUE as u32))
+            .await
+            .context("fetching playlist tracks")?;
+        return Ok(tracks.items);
+    }
+
+    let query = args.query.join(" ");
+    if query.trim().is_empty() {
+        bail!("nothing to play: pass a search query or one of --track/--album/--playlist");
+    }
+    let mut search = SearchQuery::new(&query);
+    search.limit = Some(1);
+    search.search_types = Some(vec![ResourceType::Track]);
+    let results = client.search(search).await.context("searching TIDAL")?;
+    let track = results
+        .tracks
+        .items
+        .into_iter()
+        .next()
+        .with_context(|| format!("no tracks found for \"{query}\""))?;
+    Ok(vec![track])
+}
+
+pub fn tracks_to_queue_items(tracks: &[Track]) -> Vec<queue::QueueItem> {
+    tracks
+        .iter()
+        .take(MAX_QUEUE)
+        .map(|track| queue::QueueItem {
+            track_id: track.id,
+            title: track.title.clone(),
+            artist: crate::output::artists_line(&track.artists),
+            album: track.album.title.clone(),
+            duration: track.duration,
+        })
+        .collect()
+}
+
+/// Start playback of `tracks` in the built-in background audio engine,
+/// optionally starting at `start_index`.
+pub fn play_tracks(
+    tracks: &[Track],
+    quality: AudioQuality,
+    start_index: usize,
+) -> Result<Vec<queue::QueueItem>> {
+    let metas = tracks_to_queue_items(tracks);
+    if metas.is_empty() {
+        bail!("no tracks to play");
+    }
+    let mut client = ipc::PlayerClient::connect_or_spawn()?;
+    client.load(
+        metas.clone(),
+        start_index,
+        config::quality_to_str(quality).to_string(),
+    )?;
+    Ok(metas)
+}
+
+/// Append tracks to the built-in background audio player's queue.
+pub fn append_tracks(tracks: &[Track], quality: AudioQuality) -> Result<Vec<queue::QueueItem>> {
+    let metas = tracks_to_queue_items(tracks);
+    if metas.is_empty() {
+        bail!("no tracks to queue");
+    }
+    let mut client = ipc::PlayerClient::connect_or_spawn()?;
+    client.append(metas.clone(), config::quality_to_str(quality).to_string())?;
+    Ok(metas)
+}

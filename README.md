@@ -1,0 +1,130 @@
+# termitide (Linux & Windows)
+
+Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https://tidal.com), built in Rust and modeled after [Nicolas1912i/TidalCLI](https://github.com/Nicolas1912i/TidalCLI) — with **built-in native audio playback (Windows WASAPI / Linux ALSA, PulseAudio & PipeWire via `rodio` + `symphonia`)**. **No `mpv` or any other external player is required.**
+
+## Features
+
+- **Zero external player dependencies**: Streams and decodes TIDAL audio (FLAC, FLAC-in-MP4, AAC/MP4, MP3, Vorbis, WAV) directly in-process via pure-Rust `symphonia` + `rodio`. Playback runs in a detached background daemon (`termitide __daemon`) over local loopback IPC (`127.0.0.1`), so music keeps playing even after closing your terminal.
+- **Same OAuth2 Device Flow login & token storage** (`termitide auth login`, `~/.config/termitide/tokens.json` with `0600` permissions on Linux / `%APPDATA%\termitide\tokens.json` on Windows, automatic token refresh, plus interactive device-flow login right inside the TUI).
+- **Full CLI compatibility** with TidalCLI controls (`search`, `play`, `player pause/resume/toggle/next/prev/seek/stop/status/volume/queue/lyrics`, `playlist`, `favorites`, `app`).
+- **Interactive Main Menu** (run `termitide` / `termitide.exe` with no arguments, or `termitide tui`).
+- **Dedicated Player Window** (Main Menu `[1]`, press `[w]` anywhere, or `termitide player window`):
+  - **Synced & Plain Lyrics** (TIDAL `/v1/tracks/{id}/lyrics` with automatic `lrclib.net` fallback; highlights and auto-scrolls the active LRC line in real time)
+  - **Live Play Progression** (real-time progress bar, elapsed/remaining/total time, interactive seeking `←`/`→`)
+  - **Liked Songs Indicator & Toggle** (`♥ IN LIKED SONGS` / `♡ NOT IN LIKED SONGS`, press `[l]` to like/unlike instantly)
+  - **Playback & Volume Controls** (`Space`, `n`/`p`, `←`/`→`, `+`/`-`, `a` to add to playlist, `s` to stop)
+- **Interactive Playlist Manager** (Main Menu `[2]` or `termitide tui --playlists`):
+  - Browse all your playlists & inspect tracks (with `♥` liked indicators)
+  - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)
+  - Search TIDAL and add tracks directly to a playlist (`+`), add the currently playing track (`t`), or remove tracks (`d`)
+  - Play an entire playlist (`P`), play starting from a specific track (`Enter`), or append to queue (`a`)
+
+---
+
+## Quick Start
+
+### Linux
+```sh
+chmod +x termitide
+./termitide auth login      # OAuth2 device flow (opens your browser)
+./termitide                 # Launch interactive Main Menu
+./termitide player window   # Jump straight to the Player Window
+```
+
+### Windows (Command Prompt / PowerShell / Windows Terminal)
+```powershell
+.\termitide.exe auth login     # OAuth2 device flow (opens your browser)
+.\termitide.exe                # Launch interactive Main Menu
+.\termitide.exe player window  # Jump straight to the Player Window
+```
+
+---
+
+## Building from Source
+
+### Linux
+Requires Rust (stable), `pkg-config`, `libasound2-dev` (ALSA), and `libdbus-1-dev` (MPRIS):
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libdbus-1-dev
+cargo build --release
+# Output: target/release/termitide
+```
+
+### Windows (native or cross-compiled from Linux)
+```sh
+# Native on Windows (Visual Studio C++ Build Tools)
+cargo build --release
+
+# Cross-compile termitide.exe from Linux (requires gcc-mingw-w64-x86-64)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+# Output: target/x86_64-pc-windows-gnu/release/termitide.exe
+```
+
+---
+
+## TUI Keybindings
+
+| Context | Key | Action |
+|---|---|---|
+| Global | `w` | Open **Player Window** |
+| Global | `m` / `Esc` | Return to **Main Menu** |
+| Global | `Space` | Play / Pause toggle |
+| Global | `Q` / `Ctrl+C` | Quit |
+| Main Menu | `↑`/`↓` or `1`–`6`, `Enter` | Open Player Window, Playlists, Search, Liked Songs, Queue, or Account/Login |
+| Player Window | `n` / `p` | Next / Previous track |
+| Player Window | `←` / `→` (`Shift` for ±15s) | Seek ±5s |
+| Player Window | `+` / `-` | Volume up / down |
+| Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`) |
+| Player Window | `a` | Add current track to a playlist |
+| Player Window | `↑` / `↓`, `c` | Scroll lyrics / re-enable auto-sync |
+| Player Window | `s` | Stop playback |
+| Playlists | `Tab` / `←` / `→` | Switch between Playlists & Tracks panes |
+| Playlists | `c` / `e` / `Shift+D` | Create / Edit / Delete playlist |
+| Playlists | `+` / `t` / `d` | Search & add track / Add currently playing track / Remove track |
+| Playlists | `P` / `Enter` / `a` | Play playlist / Play from track / Queue |
+
+---
+
+## CLI Commands (same controls as TidalCLI)
+
+```powershell
+# Authentication (OAuth2 device flow)
+termitide auth login
+termitide auth status
+termitide auth logout
+
+# Search
+termitide search "aphex twin"
+termitide search "xtal" --type track --json
+
+# Built-in Background Playback (no mpv required)
+termitide play "windowlicker"
+termitide play --track 16025251
+termitide play --album 61799588
+termitide play --playlist <uuid>
+termitide player status
+termitide player pause | resume | toggle | next | prev | stop
+termitide player seek +15
+termitide player volume 60
+termitide player lyrics
+termitide player queue
+termitide player queue add "xtal"
+
+# Playlists
+termitide playlist list
+termitide playlist show <uuid>
+termitide playlist create "Late Night" --description "Chill"
+termitide playlist edit <uuid> --title "Midnight Mix" --description "Updated"
+termitide playlist add <uuid> --track 16025251
+termitide playlist remove <uuid> --track 16025251
+termitide playlist delete <uuid>
+
+# Favorites (Liked Songs)
+termitide favorites tracks | albums | artists
+termitide favorites add --track 16023303
+termitide favorites remove --track 16023303
+
+# Control TIDAL Desktop App (Windows media keys)
+termitide app play-pause | next | prev
+```
