@@ -52,6 +52,7 @@ mod backend {
 
     #[derive(Debug, Clone, Copy, Default)]
     pub struct BackendPoll {
+        pub generation: u64,
         pub position_secs: f64,
         pub track_finished: bool,
     }
@@ -161,17 +162,19 @@ mod backend {
                                 track_loaded = false;
                             }
                             AudioCmd::Poll(reply) => {
+                                // Idempotent poll: never clear `track_loaded` here, because
+                                // `DaemonState::snapshot()` (Status requests from the TUI/CLI)
+                                // also polls the audio thread and must not consume the
+                                // track-finished signal before the auto-advance watcher sees it.
                                 let poll = if let Some(s) = &sink {
-                                    let finished = track_loaded && s.empty();
-                                    if finished {
-                                        track_loaded = false;
-                                    }
                                     BackendPoll {
+                                        generation: active_gen,
                                         position_secs: s.get_pos().as_secs_f64(),
-                                        track_finished: finished,
+                                        track_finished: track_loaded && s.empty(),
                                     }
                                 } else {
                                     BackendPoll {
+                                        generation: active_gen,
                                         position_secs: 0.0,
                                         track_finished: false,
                                     }
@@ -197,12 +200,31 @@ mod backend {
         /// Headless audio handle for unit tests in environments without a soundcard.
         #[cfg(test)]
         pub fn start_dummy() -> Self {
+            Self::start_dummy_with_finish_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        }
+
+        #[cfg(test)]
+        pub fn start_dummy_with_finish_flag(finished: Arc<std::sync::atomic::AtomicBool>) -> Self {
+            use std::sync::atomic::Ordering;
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<AudioCmd>();
             std::thread::spawn(move || {
+                let mut active_gen: u64 = 0;
+                let mut track_loaded = true;
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
+                        AudioCmd::SetGeneration(g) => {
+                            active_gen = g;
+                            track_loaded = false;
+                        }
+                        AudioCmd::StopTrack => {
+                            track_loaded = false;
+                        }
                         AudioCmd::Poll(reply) => {
-                            let _ = reply.send(BackendPoll::default());
+                            let _ = reply.send(BackendPoll {
+                                generation: active_gen,
+                                position_secs: 0.0,
+                                track_finished: track_loaded && finished.load(Ordering::SeqCst),
+                            });
                         }
                         AudioCmd::SeekAbsolute(_, reply) | AudioCmd::SeekRelative(_, reply) => {
                             let _ = reply.send(Ok(()));
@@ -660,6 +682,49 @@ async fn resolve_and_decode(
     Err(final_err)
 }
 
+async fn check_playback_tick(
+    state: &Arc<Mutex<DaemonState>>,
+) -> (Option<usize>, Option<PendingScrobble>) {
+    let mut s = state.lock().await;
+    if s.buffering || s.paused || s.current_index.is_none() {
+        if let Some(scrobbler) = s.scrobbler.as_mut() {
+            scrobbler.pause();
+        }
+        return (None, None);
+    }
+
+    let now = Instant::now();
+    let mut ready = s.scrobbler.as_mut().and_then(|sc| sc.tick_playing(now));
+    let poll = s.audio.poll().await;
+    let next = if poll.track_finished && poll.generation == s.generation {
+        if ready.is_none() {
+            ready = s
+                .scrobbler
+                .as_mut()
+                .and_then(|sc| sc.on_track_finished(Instant::now()));
+        }
+        if let Some(cur) = s.current_index {
+            if cur + 1 < s.queue.len() {
+                // Immediately mark buffering & stop the finished sink so no duplicate
+                // auto-advance can fire before `spawn_load_track` acquires the lock.
+                s.buffering = true;
+                s.audio.stop_track();
+                Some(cur + 1)
+            } else {
+                s.paused = true;
+                s.audio.stop_track();
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (next, ready)
+}
+
 /// Entrypoint for `termitide __daemon`: hosts the built-in background audio engine.
 pub async fn run_daemon(config: Config) -> Result<()> {
     let audio = Arc::new(backend::AudioHandle::start()?);
@@ -683,43 +748,7 @@ pub async fn run_daemon(config: Config) -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
         loop {
             interval.tick().await;
-            let (next_to_load, scrobble_ready) = {
-                let mut s = watcher_state.lock().await;
-                if s.buffering || s.paused || s.current_index.is_none() {
-                    if let Some(scrobbler) = s.scrobbler.as_mut() {
-                        scrobbler.pause();
-                    }
-                    (None, None)
-                } else {
-                    let now = Instant::now();
-                    let mut ready = s
-                        .scrobbler
-                        .as_mut()
-                        .and_then(|sc| sc.tick_playing(now));
-                    let poll = s.audio.poll().await;
-                    let next = if poll.track_finished {
-                        if ready.is_none() {
-                            ready = s
-                                .scrobbler
-                                .as_mut()
-                                .and_then(|sc| sc.on_track_finished(Instant::now()));
-                        }
-                        if let Some(cur) = s.current_index {
-                            if cur + 1 < s.queue.len() {
-                                Some(cur + 1)
-                            } else {
-                                s.paused = true;
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    (next, ready)
-                }
-            };
+            let (next_to_load, scrobble_ready) = check_playback_tick(&watcher_state).await;
             if let Some(scrobble) = scrobble_ready {
                 spawn_lastfm_scrobble(scrobble);
             }
@@ -1067,5 +1096,39 @@ mod tests {
             snapshot.queue.iter().map(|i| i.track_id).collect::<Vec<_>>(),
             (1..=20).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn auto_advance_triggers_even_after_status_polls() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let audio = Arc::new(backend::AudioHandle::start_dummy_with_finish_flag(Arc::clone(
+            &finished,
+        )));
+        let mut daemon = DaemonState::new(Config::default(), audio);
+        daemon.queue = vec![mk_item(1), mk_item(2), mk_item(3)];
+        daemon.current_index = Some(0);
+        daemon.paused = false;
+        daemon.buffering = false;
+        let state = Arc::new(Mutex::new(daemon));
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+
+        // Track finishes on audio thread.
+        finished.store(true, Ordering::SeqCst);
+
+        // Simulate multiple TUI/CLI Status polls before the watcher runs.
+        for _ in 0..5 {
+            let resp = process_request(DaemonRequest::Status, &state, &shutdown_tx).await;
+            assert!(matches!(resp, DaemonResponse::Status { .. }));
+        }
+
+        // Auto-advance watcher must STILL see track_finished and advance to index 1.
+        let (next_idx, _) = check_playback_tick(&state).await;
+        assert_eq!(next_idx, Some(1));
+
+        // A subsequent tick before spawn_load_track runs must NOT double-advance.
+        let (dup_idx, _) = check_playback_tick(&state).await;
+        assert_eq!(dup_idx, None);
     }
 }
