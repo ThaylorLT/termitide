@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.3)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.3.3"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -127,6 +127,11 @@ jobs:
           ## termitide ${TAG}
 
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
+
+          ### Highlights
+          - **Last.fm Scrobbling & Sync**: automatic Now Playing & scrobbling in the background daemon, offline scrobble retry queue, bidirectional loved-track sync (\`termitide lastfm ...\`), and live TUI indicators/toggles.
+          - **TIDAL Mixes & Radio**: browse and play personalized TIDAL mixes (\`termitide mix ...\`, TUI Main Menu \`[3]\`), plus Track Radio & Artist Radio (\`termitide radio ...\`, or press \`r\` on any track).
+          - **Reversible Queue Shuffle**: toggle shuffle live (\`termitide player shuffle\`, \`--shuffle\`, or press \`z\` in Player Window / Queue) while keeping the active track playing uninterrupted.
 
           ### Downloads
           | Platform | Archive | Standalone Binary |

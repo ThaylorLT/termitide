@@ -1,6 +1,6 @@
 use crate::output::{artists_line, fmt_duration};
 use crate::tui::app::{App, Modal, Screen, MAIN_MENU_ITEMS};
-use crate::tui::{player_view, playlist_view, views};
+use crate::tui::{mix_view, player_view, playlist_view, views};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -36,6 +36,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Screen::MainMenu => render_main_menu(f, app, chunks[1]),
         Screen::Player => player_view::render(f, app, chunks[1]),
         Screen::Playlists => playlist_view::render(f, app, chunks[1]),
+        Screen::Mixes => mix_view::render(f, app, chunks[1]),
         Screen::Search => views::render_search(f, app, chunks[1]),
         Screen::LikedSongs => views::render_liked_songs(f, app, chunks[1]),
         Screen::Queue => views::render_queue(f, app, chunks[1]),
@@ -59,6 +60,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         Screen::MainMenu => "Main Menu",
         Screen::Player => "Main Menu › Player Window",
         Screen::Playlists => "Main Menu › Playlists",
+        Screen::Mixes => "Main Menu › Mixes & Radio",
         Screen::Search => "Main Menu › Search",
         Screen::LikedSongs => "Main Menu › Liked Songs",
         Screen::Queue => "Main Menu › Queue",
@@ -120,7 +122,7 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Use ↑/↓ (or 1-6) and Enter to open a screen · Press [w] anytime for the Player Window",
+            "Use ↑/↓ (or 1-7) and Enter to open a screen · Press [w] anytime for the Player Window",
             Style::default().fg(Color::Gray),
         )),
     ])
@@ -139,12 +141,13 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
             let icon = match i {
                 0 => "▶",
                 1 => "♫",
-                2 => "⌕",
-                3 => "♥",
-                4 => "≡",
+                2 => "✦",
+                3 => "⌕",
+                4 => "♥",
+                5 => "≡",
                 _ => "⚙",
             };
-            let title_style = if i == 3 {
+            let title_style = if i == 4 {
                 Style::default()
                     .fg(HEART_PINK)
                     .add_modifier(Modifier::BOLD)
@@ -201,7 +204,7 @@ fn render_mini_player(f: &mut Frame, app: &App, area: Rect) {
         let idle = Paragraph::new(Line::from(vec![
             Span::styled(" ⏹ Idle  ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                "Press [1] or [w] to open Player Window · [3] to Search",
+                "Press [1] or [w] for Player · [3] Mixes & Radio · [4] Search",
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
@@ -220,6 +223,11 @@ fn render_mini_player(f: &mut Frame, app: &App, area: Rect) {
         Some(false) => Span::styled(" ♡ ", Style::default().fg(Color::DarkGray)),
         None => Span::raw("   "),
     };
+    let shuffle_span = if app.player.shuffle {
+        Span::styled(" ⇄ ", Style::default().fg(Color::Magenta))
+    } else {
+        Span::raw("")
+    };
 
     let info = Line::from(vec![
         Span::styled(
@@ -230,6 +238,7 @@ fn render_mini_player(f: &mut Frame, app: &App, area: Rect) {
                 Color::Green
             }),
         ),
+        shuffle_span,
         heart,
         Span::styled(
             track.title.clone(),
@@ -271,10 +280,10 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 
     let text = match app.screen {
         Screen::MainMenu => {
-            " [↑/↓] Navigate  [Enter / 1-6] Open  [w] Player Window  [Space] Play/Pause  [q] Quit"
+            " [↑/↓] Navigate  [Enter / 1-7] Open  [w] Player Window  [Space] Play/Pause  [q] Quit"
         }
         Screen::Player => {
-            " [Esc/m] Main Menu  [Space] Play/Pause  [n/p] Next/Prev  [←/→] Seek  [+/-] Vol  [l] Like  [a] +Playlist  [↑/↓] Scroll Lyrics  [c] Auto-Sync  [Q] Quit"
+            " [Esc/m] Menu  [Space] Play  [n/p] Skip  [z] Shuffle  [r] Radio  [←/→] Seek  [+/-] Vol  [l] Like  [a] +List  [Q] Quit"
         }
         _ => " [Esc/m] Main Menu  [w] Player Window  [Space] Play/Pause  [q] Back  [Q] Quit",
     };
@@ -655,6 +664,10 @@ mod tests {
                 duration: 200,
             }],
             last_error: None,
+            shuffle: true,
+            lastfm_enabled: true,
+            lastfm_scrobbled: true,
+            lastfm_pending: 0,
         };
         app.lyrics = LyricsState::Loaded(LyricsData {
             track_id: 16025251,
@@ -669,6 +682,8 @@ mod tests {
         assert!(liked_screen.contains("Windowlicker"));
         assert!(liked_screen.contains("Aphex Twin"));
         assert!(liked_screen.contains("IN LIKED SONGS"));
+        assert!(liked_screen.contains("SHUFFLE"));
+        assert!(liked_screen.contains("SCROBBLED"));
         assert!(liked_screen.contains("Play Progression"));
         assert!(liked_screen.contains("1:15"));
         assert!(liked_screen.contains("3:20"));
@@ -680,6 +695,64 @@ mod tests {
         app.liked_ids.remove(&16025251);
         let unliked_screen = render_to_string(&app, 110, 32);
         assert!(unliked_screen.contains("Not in Liked Songs"));
+    }
+
+    #[tokio::test]
+    async fn mixes_screen_renders_mixes_and_controls() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Mixes,
+            tx,
+        );
+        app.auth = Some(StoredAuth {
+            access_token: "tok".into(),
+            refresh_token: "ref".into(),
+            user_id: 42,
+            country_code: Some("US".into()),
+            username: Some("demo_user".into()),
+            email: None,
+        });
+        app.mixes = vec![crate::api::TidalMix {
+            id: "001abc".into(),
+            title: "My Mix 1".into(),
+            subtitle: "Aphex Twin, Boards of Canada".into(),
+            mix_type: "MY_MIX".into(),
+        }];
+
+        let screen = render_to_string(&app, 110, 32);
+        assert!(screen.contains("Your TIDAL Mixes"));
+        assert!(screen.contains("My Mix 1"));
+        assert!(screen.contains("Play Shuffled"));
+    }
+
+    #[tokio::test]
+    async fn account_screen_shows_lastfm_sync_status() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Account,
+            tx,
+        );
+        app.lastfm = Some(crate::lastfm::LastFmSession {
+            username: "scrobbler_dev".into(),
+            session_key: "sk".into(),
+            api_key: "key".into(),
+            api_secret: "sec".into(),
+            enabled: true,
+            sync_loved: true,
+        });
+        app.lastfm_pending = 2;
+
+        let screen = render_to_string(&app, 110, 34);
+        assert!(screen.contains("Last.fm Scrobbling & Sync"));
+        assert!(screen.contains("LAST.FM CONNECTED"));
+        assert!(screen.contains("scrobbler_dev"));
+        assert!(screen.contains("Toggle Scrobbling"));
     }
 
     #[tokio::test]

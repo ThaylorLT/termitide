@@ -54,12 +54,34 @@ pub async fn artists(client: &TidalClient, json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn sync_lastfm_love(client: &TidalClient, track_id: u64, love: bool) {
+    let Ok(Some(session)) = crate::lastfm::load_session() else {
+        return;
+    };
+    if !session.enabled || !session.sync_loved {
+        return;
+    }
+    let Ok(track) = client.track(track_id).await else {
+        return;
+    };
+    let artist = output::artists_line(&track.artists);
+    let res = if love {
+        crate::lastfm::love_track(&session, &artist, &track.title).await
+    } else {
+        crate::lastfm::unlove_track(&session, &artist, &track.title).await
+    };
+    if let Err(e) = res {
+        eprintln!("warning: Last.fm love sync failed: {e:#}");
+    }
+}
+
 pub async fn add(client: &TidalClient, item: &FavoriteItem) -> Result<()> {
     if let Some(id) = item.track {
         client
             .add_favorite_track(id)
             .await
             .context("adding favorite track")?;
+        sync_lastfm_love(client, id, true).await;
         println!("Track {id} added to favorites.");
     } else if let Some(id) = item.album {
         client
@@ -83,6 +105,7 @@ pub async fn remove(client: &TidalClient, item: &FavoriteItem) -> Result<()> {
             .remove_favorite_track(id)
             .await
             .context("removing favorite track")?;
+        sync_lastfm_love(client, id, false).await;
         println!("Track {id} removed from favorites.");
     } else if let Some(id) = item.album {
         client

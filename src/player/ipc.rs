@@ -26,6 +26,14 @@ pub struct PlayerSnapshot {
     pub queue_index: Option<usize>,
     pub queue: Vec<queue::QueueItem>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub lastfm_enabled: bool,
+    #[serde(default)]
+    pub lastfm_scrobbled: bool,
+    #[serde(default)]
+    pub lastfm_pending: usize,
 }
 
 impl Default for PlayerSnapshot {
@@ -40,6 +48,10 @@ impl Default for PlayerSnapshot {
             queue_index: None,
             queue: Vec::new(),
             last_error: None,
+            shuffle: false,
+            lastfm_enabled: false,
+            lastfm_scrobbled: false,
+            lastfm_pending: 0,
         }
     }
 }
@@ -74,6 +86,8 @@ pub enum DaemonRequest {
         items: Vec<queue::QueueItem>,
         start_index: usize,
         quality: String,
+        #[serde(default)]
+        shuffle: Option<bool>,
     },
     Append {
         items: Vec<queue::QueueItem>,
@@ -95,6 +109,10 @@ pub enum DaemonRequest {
     },
     SetVolume {
         level: u8,
+    },
+    SetShuffle {
+        /// `None` toggles shuffle; `Some(true/false)` sets it explicitly.
+        enabled: Option<bool>,
     },
     Status,
     Quit,
@@ -261,11 +279,13 @@ impl PlayerClient {
         items: Vec<queue::QueueItem>,
         start_index: usize,
         quality: String,
+        shuffle: Option<bool>,
     ) -> Result<()> {
         self.send(&DaemonRequest::Load {
             items,
             start_index,
             quality,
+            shuffle,
         })?;
         Ok(())
     }
@@ -322,6 +342,11 @@ impl PlayerClient {
         Ok(())
     }
 
+    pub fn set_shuffle(&mut self, enabled: Option<bool>) -> Result<bool> {
+        self.send(&DaemonRequest::SetShuffle { enabled })?;
+        Ok(self.status()?.shuffle)
+    }
+
     pub fn quit(&mut self) {
         let _ = self.send(&DaemonRequest::Quit);
         cleanup_runtime_files();
@@ -345,6 +370,14 @@ pub fn poll_snapshot() -> PlayerSnapshot {
         queue_index: None,
         queue: queue::load(),
         last_error: None,
+        shuffle: false,
+        lastfm_enabled: crate::lastfm::load_session()
+            .ok()
+            .flatten()
+            .map(|s| s.enabled)
+            .unwrap_or(false),
+        lastfm_scrobbled: false,
+        lastfm_pending: crate::lastfm::pending_count(),
     }
 }
 
@@ -399,6 +432,10 @@ mod tests {
                 duration: 240,
             }],
             last_error: None,
+            shuffle: false,
+            lastfm_enabled: false,
+            lastfm_scrobbled: false,
+            lastfm_pending: 0,
         };
         assert!((snap.progress_ratio() - 0.25).abs() < 1e-6);
 
