@@ -13,7 +13,7 @@ with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL 
 
 <br/>
 
-![termitide Player Window](docs/screenshots/player-window.svg)
+![termitide Player Window](docs/screenshots/player-window.png)
 
 </div>
 
@@ -22,10 +22,10 @@ with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL 
 ## Screenshots
 
 ### Main Menu
-![termitide Main Menu](docs/screenshots/main-menu.svg)
+![termitide Main Menu](docs/screenshots/main-menu.png)
 
 ### TIDAL Mixes & Radio
-![termitide Mixes & Radio](docs/screenshots/mixes-radio.svg)
+![termitide Mixes & Radio](docs/screenshots/mixes-radio.png)
 
 ---
 
