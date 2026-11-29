@@ -1,4 +1,5 @@
 pub mod app;
+mod mix_view;
 mod player_view;
 mod playlist_view;
 mod ui;

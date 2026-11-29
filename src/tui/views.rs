@@ -197,8 +197,13 @@ pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 pub fn render_queue(f: &mut Frame, app: &App, area: Rect) {
+    let shuffle_badge = if app.player.shuffle {
+        "⇄ SHUFFLE ON"
+    } else {
+        "Shuffle OFF"
+    };
     let title = format!(
-        " ≡ Playback Queue ({} tracks) · [Enter] Jump & Open Player  [n/p] Next/Prev  [s] Stop ",
+        " ≡ Playback Queue ({} tracks · {shuffle_badge}) · [Enter] Jump  [z] Shuffle  [r] Radio  [n/p] Skip  [s] Stop ",
         app.player.queue.len()
     );
     let block = Block::default()

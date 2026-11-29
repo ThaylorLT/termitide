@@ -149,3 +149,484 @@ pub async fn delete_playlist(config: &Config, uuid: &str) -> Result<()> {
     }
     Ok(())
 }
+
+// ============================================================================
+// TIDAL Mixes & Radio (v1 REST API)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct TidalMix {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub mix_type: String,
+}
+
+async fn tidal_get_json_with_refresh(
+    config: &Config,
+    client: &TidalClient,
+    path_and_query: &str,
+) -> Result<serde_json::Value> {
+    let http = http_client()?;
+    let mut stored = auth::load()?.ok_or(CliError::AuthRequired)?;
+    let mut refreshed = false;
+
+    loop {
+        let cc = stored.country_code.as_deref().unwrap_or("US");
+        let sep = if path_and_query.contains('?') { '&' } else { '?' };
+        let url = format!("{TIDAL_API_BASE}{path_and_query}{sep}countryCode={cc}");
+        let resp = http
+            .get(&url)
+            .bearer_auth(&stored.access_token)
+            .header("x-tidal-token", config.client_id())
+            .send()
+            .await
+            .with_context(|| format!("requesting TIDAL endpoint {path_and_query}"))?;
+
+        if resp.status().as_u16() == 401 && !refreshed {
+            refreshed = true;
+            // Trigger tidalrs's built-in refresh flow, which persists updated tokens via callback.
+            let _ = client.favorite_tracks(Some(0), Some(1), None, None).await;
+            if let Ok(Some(updated)) = auth::load() {
+                stored = updated;
+                continue;
+            }
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("TIDAL API returned {status} for {path_and_query}: {body}");
+        }
+
+        return resp
+            .json::<serde_json::Value>()
+            .await
+            .with_context(|| format!("parsing JSON from {path_and_query}"));
+    }
+}
+
+/// Extract `TidalMix` entries from a TIDAL `/v1/pages/*` or `/v1/users/*/favorites/mixes` payload.
+pub fn parse_mixes_from_json(root: &serde_json::Value) -> Vec<TidalMix> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_mixes_recursive(root, &mut seen, &mut out);
+    out
+}
+
+fn collect_mixes_recursive(
+    val: &serde_json::Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<TidalMix>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            // Direct mix object (has `id`, `title`, and either `mixType` or `subTitle` without `duration`)
+            let has_mix_type = map.get("mixType").and_then(|v| v.as_str()).is_some();
+            let is_mix_list_item = has_mix_type
+                || (map.get("subTitle").and_then(|v| v.as_str()).is_some()
+                    && map.get("duration").is_none()
+                    && map.get("numberOfTracks").is_none());
+
+            if is_mix_list_item {
+                if let (Some(id), Some(title)) = (
+                    map.get("id").and_then(|v| v.as_str()),
+                    map.get("title").and_then(|v| v.as_str()),
+                ) {
+                    if !id.is_empty() && !title.is_empty() && seen.insert(id.to_string()) {
+                        let subtitle = map
+                            .get("subTitle")
+                            .or_else(|| map.get("subtitle"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let mix_type = map
+                            .get("mixType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("MIX")
+                            .to_string();
+                        out.push(TidalMix {
+                            id: id.to_string(),
+                            title: title.to_string(),
+                            subtitle,
+                            mix_type,
+                        });
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_mixes_recursive(child, seen, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_mixes_recursive(item, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LenientAlbum {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    vibrant_color: Option<String>,
+    #[serde(default)]
+    video_cover: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LenientTrack {
+    id: u64,
+    #[serde(default)]
+    track_number: u32,
+    #[serde(default)]
+    artists: Vec<tidalrs::ArtistSummary>,
+    #[serde(default)]
+    album: Option<LenientAlbum>,
+    #[serde(default)]
+    audio_quality: Option<tidalrs::AudioQuality>,
+    #[serde(default)]
+    duration: u32,
+    #[serde(default)]
+    explicit: bool,
+    #[serde(default)]
+    isrc: Option<String>,
+    #[serde(default)]
+    popularity: u32,
+    title: String,
+    #[serde(default, rename = "mediaMetadata")]
+    media_metadata: Option<tidalrs::MediaMetadata>,
+    #[serde(default)]
+    copyright: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    bpm: Option<u32>,
+    #[serde(default)]
+    upload: Option<bool>,
+}
+
+fn try_parse_track(val: &serde_json::Value) -> Option<tidalrs::Track> {
+    if let Ok(track) = serde_json::from_value::<tidalrs::Track>(val.clone()) {
+        return (track.id != 0).then_some(track);
+    }
+    let raw: LenientTrack = serde_json::from_value(val.clone()).ok()?;
+    if raw.id == 0 || raw.title.is_empty() {
+        return None;
+    }
+    let album = raw
+        .album
+        .map(|a| tidalrs::AlbumSummary {
+            id: a.id,
+            title: a.title,
+            cover: a.cover,
+            release_date: a.release_date,
+            vibrant_color: a.vibrant_color,
+            video_cover: a.video_cover,
+        })
+        .unwrap_or(tidalrs::AlbumSummary {
+            id: 0,
+            title: String::new(),
+            cover: None,
+            release_date: None,
+            vibrant_color: None,
+            video_cover: None,
+        });
+    Some(tidalrs::Track {
+        id: raw.id,
+        track_number: raw.track_number,
+        artists: raw.artists,
+        album,
+        audio_quality: raw.audio_quality.unwrap_or(tidalrs::AudioQuality::Lossless),
+        duration: raw.duration,
+        explicit: raw.explicit,
+        isrc: raw.isrc,
+        popularity: raw.popularity,
+        title: raw.title,
+        media_metadata: raw.media_metadata,
+        copyright: raw.copyright,
+        url: raw.url,
+        bpm: raw.bpm,
+        upload: raw.upload,
+    })
+}
+
+/// Extract `tidalrs::Track` entries from a TIDAL `/v1/mixes/{id}/items`, `/v1/pages/mix`,
+/// or `/v1/{tracks,artists}/{id}/radio` JSON payload.
+pub fn parse_tracks_from_json(root: &serde_json::Value) -> Vec<tidalrs::Track> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_tracks_recursive(root, &mut seen, &mut out);
+    out
+}
+
+fn collect_tracks_recursive(
+    val: &serde_json::Value,
+    seen: &mut HashSet<u64>,
+    out: &mut Vec<tidalrs::Track>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            // Wrapped mix item: `{ "item": { ...track... }, "type": "track" }`
+            if let Some(item_val) = map.get("item") {
+                if let Some(track) = try_parse_track(item_val) {
+                    if seen.insert(track.id) {
+                        out.push(track);
+                    }
+                    return;
+                }
+            }
+            // Direct track object (check for `duration`, `title`, `artists` to avoid spurious parses)
+            if map.get("duration").is_some()
+                && map.get("title").is_some()
+                && map.get("artists").is_some()
+            {
+                if let Some(track) = try_parse_track(val) {
+                    if seen.insert(track.id) {
+                        out.push(track);
+                    }
+                    return;
+                }
+            }
+            for child in map.values() {
+                collect_tracks_recursive(child, seen, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_tracks_recursive(item, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fetch the signed-in user's personalized TIDAL mixes (My Mixes, Daily Discovery, Artist/Track Mixes).
+pub async fn fetch_user_mixes(config: &Config, client: &TidalClient) -> Result<Vec<TidalMix>> {
+    let stored = auth::load()?.ok_or(CliError::AuthRequired)?;
+    let mut mixes = Vec::new();
+    let mut seen = HashSet::new();
+    let mut last_err = None;
+
+    let endpoints = [
+        "/pages/my_collection_my_mixes?deviceType=BROWSER&locale=en_US".to_string(),
+        format!("/users/{}/favorites/mixes?limit=100", stored.user_id),
+        "/pages/mixes?deviceType=BROWSER&locale=en_US".to_string(),
+        "/pages/home?deviceType=BROWSER&locale=en_US".to_string(),
+    ];
+
+    for (idx, ep) in endpoints.iter().enumerate() {
+        // Only fall back to `/pages/mixes` and `/pages/home` if primary collection returned nothing.
+        if idx >= 2 && !mixes.is_empty() {
+            break;
+        }
+        match tidal_get_json_with_refresh(config, client, ep).await {
+            Ok(json) => {
+                for mix in parse_mixes_from_json(&json) {
+                    if seen.insert(mix.id.clone()) {
+                        mixes.push(mix);
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if mixes.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err).context("fetching TIDAL mixes");
+        }
+    }
+    Ok(mixes)
+}
+
+/// Fetch tracks belonging to a TIDAL mix by Mix ID.
+pub async fn fetch_mix_tracks(
+    config: &Config,
+    client: &TidalClient,
+    mix_id: &str,
+) -> Result<Vec<tidalrs::Track>> {
+    let primary = format!("/mixes/{mix_id}/items?limit=100&offset=0");
+    match tidal_get_json_with_refresh(config, client, &primary).await {
+        Ok(json) => {
+            let tracks = parse_tracks_from_json(&json);
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        Err(_) => {}
+    }
+
+    let fallback = format!("/pages/mix?mixId={mix_id}&deviceType=BROWSER&locale=en_US");
+    let json = tidal_get_json_with_refresh(config, client, &fallback)
+        .await
+        .with_context(|| format!("fetching tracks for mix {mix_id}"))?;
+    let tracks = parse_tracks_from_json(&json);
+    if tracks.is_empty() {
+        bail!("no tracks found in mix \"{mix_id}\"");
+    }
+    Ok(tracks)
+}
+
+/// Fetch Track Radio (similar tracks seeded by a TIDAL track ID).
+pub async fn fetch_track_radio(
+    config: &Config,
+    client: &TidalClient,
+    track_id: u64,
+    limit: u32,
+) -> Result<Vec<tidalrs::Track>> {
+    let limit = limit.clamp(1, 100);
+    let primary = format!("/tracks/{track_id}/radio?limit={limit}");
+    if let Ok(json) = tidal_get_json_with_refresh(config, client, &primary).await {
+        let tracks = parse_tracks_from_json(&json);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+
+    // Fallback: resolve TRACK_MIX from track metadata and load its mix items.
+    let meta = tidal_get_json_with_refresh(config, client, &format!("/tracks/{track_id}"))
+        .await
+        .with_context(|| format!("fetching track radio for track {track_id}"))?;
+    if let Some(mix_id) = meta
+        .get("mixes")
+        .and_then(|m| m.get("TRACK_MIX"))
+        .and_then(|v| v.as_str())
+    {
+        return fetch_mix_tracks(config, client, mix_id).await;
+    }
+
+    bail!("no radio tracks found for track {track_id}")
+}
+
+/// Fetch Artist Radio (similar tracks seeded by a TIDAL artist ID).
+pub async fn fetch_artist_radio(
+    config: &Config,
+    client: &TidalClient,
+    artist_id: u64,
+    limit: u32,
+) -> Result<Vec<tidalrs::Track>> {
+    let limit = limit.clamp(1, 100);
+    let primary = format!("/artists/{artist_id}/radio?limit={limit}");
+    if let Ok(json) = tidal_get_json_with_refresh(config, client, &primary).await {
+        let tracks = parse_tracks_from_json(&json);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+
+    // Fallback: check artist.mixes["ARTIST_MIX"] via tidalrs.
+    let artist = client
+        .artist(artist_id)
+        .await
+        .with_context(|| format!("fetching artist {artist_id} for artist radio"))?;
+    if let Some(mix_id) = artist.mixes.get("ARTIST_MIX") {
+        return fetch_mix_tracks(config, client, mix_id).await;
+    }
+
+    bail!("no radio tracks found for artist {artist_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_mixes_from_nested_tidal_pages_payload() {
+        let payload = json!({
+            "rows": [
+                {
+                    "modules": [
+                        {
+                            "title": "My Mixes",
+                            "pagedList": {
+                                "items": [
+                                    {
+                                        "id": "001abc",
+                                        "title": "My Mix 1",
+                                        "subTitle": "Aphex Twin, Boards of Canada",
+                                        "mixType": "MY_MIX"
+                                    },
+                                    {
+                                        "id": "002def",
+                                        "title": "My Daily Discovery",
+                                        "subTitle": "Fresh picks for you",
+                                        "mixType": "DAILY_DISCOVERY_MIX"
+                                    },
+                                    {
+                                        "id": "001abc",
+                                        "title": "My Mix 1",
+                                        "subTitle": "Duplicate should be deduped",
+                                        "mixType": "MY_MIX"
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let mixes = parse_mixes_from_json(&payload);
+        assert_eq!(mixes.len(), 2);
+        assert_eq!(mixes[0].id, "001abc");
+        assert_eq!(mixes[0].title, "My Mix 1");
+        assert_eq!(mixes[0].subtitle, "Aphex Twin, Boards of Canada");
+        assert_eq!(mixes[0].mix_type, "MY_MIX");
+        assert_eq!(mixes[1].id, "002def");
+        assert_eq!(mixes[1].mix_type, "DAILY_DISCOVERY_MIX");
+    }
+
+    #[test]
+    fn parses_wrapped_mix_items_and_direct_radio_tracks() {
+        let sample_track = |id: u64, title: &str| {
+            json!({
+                "id": id,
+                "trackNumber": 1,
+                "artists": [{"id": 10, "name": "Aphex Twin", "type": "MAIN"}],
+                "album": {"id": 20, "title": "Selected Ambient Works", "cover": null},
+                "duration": 294,
+                "title": title,
+                "explicit": false
+            })
+        };
+
+        let mix_payload = json!({
+            "items": [
+                { "item": sample_track(101, "Xtal"), "type": "track" },
+                { "item": sample_track(102, "Tha"), "type": "track" }
+            ]
+        });
+        let mix_tracks = parse_tracks_from_json(&mix_payload);
+        assert_eq!(mix_tracks.len(), 2);
+        assert_eq!(mix_tracks[0].id, 101);
+        assert_eq!(mix_tracks[1].title, "Tha");
+
+        let radio_payload = json!({
+            "items": [
+                sample_track(201, "Windowlicker"),
+                sample_track(202, "Alberto Balsalm")
+            ]
+        });
+        let radio_tracks = parse_tracks_from_json(&radio_payload);
+        assert_eq!(radio_tracks.len(), 2);
+        assert_eq!(radio_tracks[0].id, 201);
+        assert_eq!(radio_tracks[1].title, "Alberto Balsalm");
+    }
+}

@@ -301,6 +301,8 @@ struct DaemonState {
     config: Config,
     audio: Arc<backend::AudioHandle>,
     queue: Vec<QueueItem>,
+    unshuffled_queue: Option<Vec<QueueItem>>,
+    shuffle: bool,
     current_index: Option<usize>,
     quality: AudioQuality,
     volume: u8,
@@ -318,6 +320,8 @@ impl DaemonState {
             config,
             audio,
             queue: Vec::new(),
+            unshuffled_queue: None,
+            shuffle: false,
             current_index: None,
             quality: AudioQuality::Lossless,
             volume: 100,
@@ -327,6 +331,44 @@ impl DaemonState {
             consecutive_errors: 0,
             last_error: None,
             scrobbler: None,
+        }
+    }
+
+    /// Enable shuffle: preserves original order in `unshuffled_queue`, keeps the
+    /// currently playing track at index 0, and Fisher-Yates shuffles all other tracks.
+    fn apply_shuffle(&mut self) {
+        if self.unshuffled_queue.is_none() {
+            self.unshuffled_queue = Some(self.queue.clone());
+        }
+        self.shuffle = true;
+        if self.queue.len() <= 1 {
+            return;
+        }
+        if let Some(cur) = self.current_index.filter(|&i| i < self.queue.len()) {
+            let current = self.queue.remove(cur);
+            fastrand::shuffle(&mut self.queue);
+            self.queue.insert(0, current);
+            self.current_index = Some(0);
+        } else {
+            fastrand::shuffle(&mut self.queue);
+        }
+        let _ = queue::save(&self.queue);
+    }
+
+    /// Disable shuffle: restores original queue order and keeps `current_index`
+    /// pointing to the currently playing track without interrupting playback.
+    fn disable_shuffle(&mut self) {
+        self.shuffle = false;
+        let current_track_id = self
+            .current_index
+            .and_then(|i| self.queue.get(i))
+            .map(|t| t.track_id);
+        if let Some(orig) = self.unshuffled_queue.take() {
+            self.queue = orig;
+            if let Some(tid) = current_track_id {
+                self.current_index = self.queue.iter().position(|t| t.track_id == tid);
+            }
+            let _ = queue::save(&self.queue);
         }
     }
 
@@ -357,6 +399,7 @@ impl DaemonState {
             queue_index: self.current_index,
             queue: self.queue.clone(),
             last_error: self.last_error.clone(),
+            shuffle: self.shuffle,
             lastfm_enabled,
             lastfm_scrobbled: self.scrobbler.as_ref().map(|t| t.scrobbled).unwrap_or(false),
             lastfm_pending: lastfm::pending_count(),
@@ -748,20 +791,32 @@ async fn process_request(
             items,
             start_index,
             quality,
+            shuffle,
         } => {
             if items.is_empty() {
                 return DaemonResponse::Error {
                     message: "cannot load an empty queue".into(),
                 };
             }
-            let idx = start_index.min(items.len() - 1);
-            {
+            let raw_idx = start_index.min(items.len() - 1);
+            let idx = {
                 let mut s = state.lock().await;
+                if let Some(flag) = shuffle {
+                    s.shuffle = flag;
+                }
                 s.queue = items.clone();
+                s.unshuffled_queue = None;
                 s.quality = config::parse_quality(&quality);
                 s.consecutive_errors = 0;
-                let _ = queue::save(&s.queue);
-            }
+                if s.shuffle {
+                    s.current_index = Some(raw_idx);
+                    s.apply_shuffle();
+                    0
+                } else {
+                    let _ = queue::save(&s.queue);
+                    raw_idx
+                }
+            };
             spawn_load_track(Arc::clone(state), idx);
             DaemonResponse::Ok
         }
@@ -773,7 +828,16 @@ async fn process_request(
                 let mut s = state.lock().await;
                 let was_empty = s.queue.is_empty() || s.current_index.is_none();
                 let first_new = s.queue.len();
+                if let Some(orig) = s.unshuffled_queue.as_mut() {
+                    orig.extend(items.clone());
+                }
                 s.queue.extend(items);
+                if s.shuffle && !was_empty {
+                    if let Some(cur) = s.current_index {
+                        let start = (cur + 1).min(s.queue.len());
+                        fastrand::shuffle(&mut s.queue[start..]);
+                    }
+                }
                 s.quality = config::parse_quality(&quality);
                 let _ = queue::save(&s.queue);
                 if was_empty {
@@ -878,6 +942,16 @@ async fn process_request(
             s.audio.set_volume(s.volume);
             DaemonResponse::Ok
         }
+        DaemonRequest::SetShuffle { enabled } => {
+            let mut s = state.lock().await;
+            let target = enabled.unwrap_or(!s.shuffle);
+            if target {
+                s.apply_shuffle();
+            } else {
+                s.disable_shuffle();
+            }
+            DaemonResponse::Ok
+        }
         DaemonRequest::Status => {
             let snap = { state.lock().await.snapshot().await };
             DaemonResponse::Status { snapshot: snap }
@@ -898,6 +972,16 @@ async fn process_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_item(id: u64) -> QueueItem {
+        QueueItem {
+            track_id: id,
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration: 180,
+        }
+    }
 
     #[tokio::test]
     async fn daemon_controls_volume_pause_toggle_and_quit() {
@@ -931,5 +1015,57 @@ mod tests {
 
         let _ = process_request(DaemonRequest::Quit, &state, &shutdown_tx).await;
         assert!(shutdown_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn daemon_shuffle_preserves_current_track_and_restores_original_order() {
+        let audio = Arc::new(backend::AudioHandle::start_dummy());
+        let mut daemon = DaemonState::new(Config::default(), audio);
+        daemon.queue = (1..=20).map(mk_item).collect();
+        daemon.current_index = Some(7); // Track 8 currently playing
+        let state = Arc::new(Mutex::new(daemon));
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+
+        // Enable shuffle via toggle
+        assert!(matches!(
+            process_request(DaemonRequest::SetShuffle { enabled: None }, &state, &shutdown_tx).await,
+            DaemonResponse::Ok
+        ));
+        let DaemonResponse::Status { snapshot } =
+            process_request(DaemonRequest::Status, &state, &shutdown_tx).await
+        else {
+            panic!("expected Status response");
+        };
+        assert!(snapshot.shuffle);
+        assert_eq!(snapshot.queue.len(), 20);
+        assert_eq!(snapshot.queue_index, Some(0));
+        assert_eq!(snapshot.queue[0].track_id, 8);
+        let mut ids: Vec<u64> = snapshot.queue.iter().map(|i| i.track_id).collect();
+        ids.sort();
+        assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+
+        // Disable shuffle -> restores original order and keeps Track 8 at index 7
+        assert!(matches!(
+            process_request(
+                DaemonRequest::SetShuffle {
+                    enabled: Some(false)
+                },
+                &state,
+                &shutdown_tx
+            )
+            .await,
+            DaemonResponse::Ok
+        ));
+        let DaemonResponse::Status { snapshot } =
+            process_request(DaemonRequest::Status, &state, &shutdown_tx).await
+        else {
+            panic!("expected Status response");
+        };
+        assert!(!snapshot.shuffle);
+        assert_eq!(snapshot.queue_index, Some(7));
+        assert_eq!(
+            snapshot.queue.iter().map(|i| i.track_id).collect::<Vec<_>>(),
+            (1..=20).collect::<Vec<_>>()
+        );
     }
 }

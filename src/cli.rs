@@ -41,15 +41,18 @@ impl From<Quality> for tidalrs::AudioQuality {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Launch the interactive TUI (main menu, player window, playlist manager)
+    /// Launch the interactive TUI (main menu, player window, playlists, mixes & radio)
     #[command(alias = "ui", alias = "menu")]
     Tui {
         /// Jump straight into the Player Window
         #[arg(long)]
         player: bool,
         /// Jump straight into the Playlist Manager
-        #[arg(long, conflicts_with = "player")]
+        #[arg(long, conflicts_with_all = ["player", "mixes"])]
         playlists: bool,
+        /// Jump straight into TIDAL Mixes & Radio
+        #[arg(long, conflicts_with_all = ["player", "playlists"])]
+        mixes: bool,
     },
     /// Internal detached background audio player daemon (spawned automatically)
     #[command(name = "__daemon", hide = true)]
@@ -83,6 +86,16 @@ pub enum Command {
     Playlist {
         #[command(subcommand)]
         command: PlaylistCommand,
+    },
+    /// Browse and play your personalized TIDAL mixes
+    Mix {
+        #[command(subcommand)]
+        command: MixCommand,
+    },
+    /// Start TIDAL Track Radio or Artist Radio
+    Radio {
+        #[command(subcommand)]
+        command: RadioCommand,
     },
     /// Manage your favorites
     Favorites {
@@ -120,14 +133,26 @@ pub struct PlayArgs {
     /// Search query; the top matching track is played
     pub query: Vec<String>,
     /// Play a specific track by ID
-    #[arg(long, conflicts_with_all = ["album", "playlist"])]
+    #[arg(long, conflicts_with_all = ["album", "playlist", "mix", "radio_track", "radio_artist"])]
     pub track: Option<u64>,
     /// Play a whole album by ID
-    #[arg(long, conflicts_with = "playlist")]
+    #[arg(long, conflicts_with_all = ["playlist", "mix", "radio_track", "radio_artist"])]
     pub album: Option<u64>,
     /// Play a whole playlist by UUID
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["mix", "radio_track", "radio_artist"])]
     pub playlist: Option<String>,
+    /// Play a TIDAL mix by Mix ID
+    #[arg(long, conflicts_with_all = ["radio_track", "radio_artist"])]
+    pub mix: Option<String>,
+    /// Play Track Radio seeded by a TIDAL track ID
+    #[arg(long, conflicts_with = "radio_artist")]
+    pub radio_track: Option<u64>,
+    /// Play Artist Radio seeded by a TIDAL artist ID
+    #[arg(long)]
+    pub radio_artist: Option<u64>,
+    /// Shuffle the loaded queue immediately
+    #[arg(long)]
+    pub shuffle: bool,
 }
 
 #[derive(Subcommand)]
@@ -160,7 +185,12 @@ pub enum PlayerCommand {
     Lyrics,
     /// Set the player volume (0-100)
     Volume { level: u8 },
-    /// Show or extend the queue
+    /// Toggle queue shuffle, or set it explicitly (`on` / `off`)
+    Shuffle {
+        #[arg(value_enum)]
+        state: Option<ToggleState>,
+    },
+    /// Show, shuffle, or extend the queue
     Queue {
         #[command(subcommand)]
         command: Option<QueueCommand>,
@@ -171,6 +201,11 @@ pub enum PlayerCommand {
 pub enum QueueCommand {
     /// Append tracks to the queue
     Add(PlayArgs),
+    /// Toggle queue shuffle, or set it explicitly (`on` / `off`)
+    Shuffle {
+        #[arg(value_enum)]
+        state: Option<ToggleState>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -295,5 +330,52 @@ pub enum LastfmCommand {
     Recent {
         #[arg(long, default_value = "15")]
         limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MixCommand {
+    /// List your personalized TIDAL mixes (My Mixes, Daily Discovery, Artist/Track Mixes)
+    List,
+    /// Show the tracks inside a TIDAL mix
+    Show { id: String },
+    /// Play a TIDAL mix directly in the built-in background player
+    Play {
+        id: String,
+        /// Shuffle the mix tracks immediately
+        #[arg(long)]
+        shuffle: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RadioCommand {
+    /// Start Track Radio seeded by a track ID, search query, or the currently playing track
+    Track {
+        /// Track ID or search query (omit to seed from the currently playing track)
+        target: Vec<String>,
+        /// Maximum number of radio tracks to fetch (1-100)
+        #[arg(long, default_value = "50")]
+        limit: u32,
+        /// Shuffle the radio queue immediately
+        #[arg(long)]
+        shuffle: bool,
+        /// Print tracks instead of starting playback
+        #[arg(long)]
+        list_only: bool,
+    },
+    /// Start Artist Radio seeded by an artist ID or artist name
+    Artist {
+        /// Artist ID or name
+        target: Vec<String>,
+        /// Maximum number of radio tracks to fetch (1-100)
+        #[arg(long, default_value = "50")]
+        limit: u32,
+        /// Shuffle the radio queue immediately
+        #[arg(long)]
+        shuffle: bool,
+        /// Print tracks instead of starting playback
+        #[arg(long)]
+        list_only: bool,
     },
 }

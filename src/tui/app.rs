@@ -20,6 +20,7 @@ pub enum Screen {
     MainMenu,
     Player,
     Playlists,
+    Mixes,
     Search,
     LikedSongs,
     Queue,
@@ -28,6 +29,12 @@ pub enum Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistPane {
+    List,
+    Tracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixPane {
     List,
     Tracks,
 }
@@ -99,6 +106,11 @@ pub enum BgEvent {
         uuid: String,
         result: Result<Vec<Track>, String>,
     },
+    MixesLoaded(Result<Vec<api::TidalMix>, String>),
+    MixTracksLoaded {
+        mix_id: String,
+        result: Result<Vec<Track>, String>,
+    },
     SearchCompleted(Result<Vec<Track>, String>),
     AddTrackSearchCompleted(Result<Vec<Track>, String>),
     LikeToggled {
@@ -126,7 +138,7 @@ pub enum BgEvent {
 pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     (
         "Player Window",
-        "Now playing, synced lyrics, play progression, liked status & controls",
+        "Now playing, synced lyrics, play progression, shuffle, radio & liked controls",
         Screen::Player,
     ),
     (
@@ -135,8 +147,13 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
         Screen::Playlists,
     ),
     (
+        "Mixes & Radio",
+        "Browse personalized TIDAL mixes, play shuffled or launch Track Radio",
+        Screen::Mixes,
+    ),
+    (
         "Search TIDAL",
-        "Search tracks across TIDAL, play immediately, queue or add to playlist",
+        "Search tracks across TIDAL, play immediately, queue or start Track Radio",
         Screen::Search,
     ),
     (
@@ -146,7 +163,7 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Playback Queue",
-        "Inspect the active playback queue and jump to any track",
+        "Inspect the active playback queue, toggle shuffle or jump to any track",
         Screen::Queue,
     ),
     (
@@ -197,6 +214,16 @@ pub struct App {
     pub playlist_tracks_loading: bool,
     pub playlist_track_selected: usize,
 
+    // Mixes & Radio state
+    pub mixes: Vec<api::TidalMix>,
+    pub mixes_loading: bool,
+    pub mix_selected: usize,
+    pub mix_pane: MixPane,
+    pub loaded_mix_id: Option<String>,
+    pub mix_tracks: Vec<Track>,
+    pub mix_tracks_loading: bool,
+    pub mix_track_selected: usize,
+
     // Search state
     pub search_query: String,
     pub search_input_focused: bool,
@@ -232,10 +259,11 @@ impl App {
             menu_index: match initial_screen {
                 Screen::Player => 0,
                 Screen::Playlists => 1,
-                Screen::Search => 2,
-                Screen::LikedSongs => 3,
-                Screen::Queue => 4,
-                Screen::Account => 5,
+                Screen::Mixes => 2,
+                Screen::Search => 3,
+                Screen::LikedSongs => 4,
+                Screen::Queue => 5,
+                Screen::Account => 6,
                 Screen::MainMenu => 0,
             },
             modal: None,
@@ -261,6 +289,14 @@ impl App {
             playlist_tracks: Vec::new(),
             playlist_tracks_loading: false,
             playlist_track_selected: 0,
+            mixes: Vec::new(),
+            mixes_loading: false,
+            mix_selected: 0,
+            mix_pane: MixPane::List,
+            loaded_mix_id: None,
+            mix_tracks: Vec::new(),
+            mix_tracks_loading: false,
+            mix_track_selected: 0,
             search_query: String::new(),
             search_input_focused: true,
             search_results: Vec::new(),
@@ -275,10 +311,16 @@ impl App {
             app.spawn_load_playlists();
             if initial_screen == Screen::LikedSongs {
                 app.spawn_load_favorite_tracks();
+            } else if initial_screen == Screen::Mixes {
+                app.spawn_load_mixes();
             }
         }
         app.maybe_trigger_lyrics_fetch();
         app
+    }
+
+    pub fn selected_mix(&self) -> Option<&api::TidalMix> {
+        self.mixes.get(self.mix_selected)
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -397,6 +439,41 @@ impl App {
                             }
                         }
                         Err(e) => self.set_error(format!("Failed to load playlist tracks: {e}")),
+                    }
+                }
+            }
+            BgEvent::MixesLoaded(res) => {
+                self.mixes_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.mixes = list;
+                        if self.mix_selected >= self.mixes.len() {
+                            self.mix_selected = self.mixes.len().saturating_sub(1);
+                        }
+                        if let Some(mix) = self.mixes.get(self.mix_selected) {
+                            let mix_id = mix.id.clone();
+                            if self.loaded_mix_id.as_deref() != Some(mix_id.as_str()) {
+                                self.spawn_load_mix_tracks(mix_id);
+                            }
+                        } else {
+                            self.loaded_mix_id = None;
+                            self.mix_tracks.clear();
+                        }
+                    }
+                    Err(e) => self.set_error(format!("Failed to load mixes: {e}")),
+                }
+            }
+            BgEvent::MixTracksLoaded { mix_id, result } => {
+                if self.loaded_mix_id.as_deref() == Some(mix_id.as_str()) {
+                    self.mix_tracks_loading = false;
+                    match result {
+                        Ok(tracks) => {
+                            self.mix_tracks = tracks;
+                            if self.mix_track_selected >= self.mix_tracks.len() {
+                                self.mix_track_selected = self.mix_tracks.len().saturating_sub(1);
+                            }
+                        }
+                        Err(e) => self.set_error(format!("Failed to load mix tracks: {e}")),
                     }
                 }
             }
@@ -618,6 +695,7 @@ impl App {
             Screen::MainMenu => self.handle_main_menu_key(key),
             Screen::Player => self.handle_player_key(key),
             Screen::Playlists => self.handle_playlists_key(key),
+            Screen::Mixes => self.handle_mixes_key(key),
             Screen::Search => self.handle_search_results_key(key),
             Screen::LikedSongs => self.handle_liked_key(key),
             Screen::Queue => self.handle_queue_key(key),
@@ -637,6 +715,11 @@ impl App {
             Screen::Playlists => {
                 if self.is_logged_in() && self.playlists.is_empty() && !self.playlists_loading {
                     self.spawn_load_playlists();
+                }
+            }
+            Screen::Mixes => {
+                if self.is_logged_in() && self.mixes.is_empty() && !self.mixes_loading {
+                    self.spawn_load_mixes();
                 }
             }
             Screen::LikedSongs => {
@@ -680,10 +763,11 @@ impl App {
             }
             KeyCode::Char('1') => self.open_screen(Screen::Player),
             KeyCode::Char('2') => self.open_screen(Screen::Playlists),
-            KeyCode::Char('3') => self.open_screen(Screen::Search),
-            KeyCode::Char('4') => self.open_screen(Screen::LikedSongs),
-            KeyCode::Char('5') => self.open_screen(Screen::Queue),
-            KeyCode::Char('6') => self.open_screen(Screen::Account),
+            KeyCode::Char('3') => self.open_screen(Screen::Mixes),
+            KeyCode::Char('4') => self.open_screen(Screen::Search),
+            KeyCode::Char('5') => self.open_screen(Screen::LikedSongs),
+            KeyCode::Char('6') => self.open_screen(Screen::Queue),
+            KeyCode::Char('7') => self.open_screen(Screen::Account),
             KeyCode::Char('n') => self.player_next(),
             KeyCode::Char('p') => self.player_prev(),
             KeyCode::Esc => self.should_quit = true,
@@ -696,6 +780,15 @@ impl App {
             KeyCode::Esc => self.screen = Screen::MainMenu,
             KeyCode::Char('n') | KeyCode::Char('>') => self.player_next(),
             KeyCode::Char('p') | KeyCode::Char('<') => self.player_prev(),
+            KeyCode::Char('z') => self.player_toggle_shuffle(),
+            KeyCode::Char('r') => {
+                if let Some(track) = self.player.current_track().cloned() {
+                    let label = format!("{} — {}", track.title, track.artist);
+                    self.spawn_track_radio(track.track_id, label);
+                } else {
+                    self.set_info("No track is currently playing.");
+                }
+            }
             KeyCode::Left => {
                 let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
                     -15.0
@@ -741,7 +834,7 @@ impl App {
                 self.lyrics_auto_scroll = true;
                 self.set_info("Synced lyrics auto-follow enabled.");
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('R') => {
                 self.lyrics = LyricsState::Idle;
                 self.maybe_trigger_lyrics_fetch();
                 if self.is_logged_in() {
@@ -990,6 +1083,12 @@ impl App {
                     self.spawn_toggle_like(track.id);
                 }
             }
+            KeyCode::Char('r') => {
+                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                    let label = format!("{} — {}", track.title, artists_line(&track.artists));
+                    self.spawn_track_radio(track.id, label);
+                }
+            }
             _ => {}
         }
     }
@@ -1034,6 +1133,141 @@ impl App {
         }
     }
 
+    fn handle_mixes_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                if self.mix_pane == MixPane::Tracks {
+                    self.mix_pane = MixPane::List;
+                } else {
+                    self.screen = Screen::MainMenu;
+                }
+            }
+            KeyCode::Tab => {
+                self.mix_pane = match self.mix_pane {
+                    MixPane::List => MixPane::Tracks,
+                    MixPane::Tracks => MixPane::List,
+                };
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.mix_pane = MixPane::List,
+            KeyCode::Right | KeyCode::Char('l') if self.mix_pane == MixPane::List => {
+                self.mix_pane = MixPane::Tracks;
+                if let Some(mix) = self.selected_mix() {
+                    let id = mix.id.clone();
+                    if self.loaded_mix_id.as_deref() != Some(id.as_str()) {
+                        self.spawn_load_mix_tracks(id);
+                    }
+                }
+            }
+            KeyCode::Char('R') => {
+                if self.require_login_toast() {
+                    self.loaded_mix_id = None;
+                    self.spawn_load_mixes();
+                }
+            }
+            _ => match self.mix_pane {
+                MixPane::List => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if self.mix_selected > 0 {
+                            self.mix_selected -= 1;
+                            if let Some(mix) = self.selected_mix() {
+                                let id = mix.id.clone();
+                                self.spawn_load_mix_tracks(id);
+                            }
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if self.mix_selected + 1 < self.mixes.len() {
+                            self.mix_selected += 1;
+                            if let Some(mix) = self.selected_mix() {
+                                let id = mix.id.clone();
+                                self.spawn_load_mix_tracks(id);
+                            }
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('P') => {
+                        if !self.mix_tracks.is_empty()
+                            && self.loaded_mix_id.as_deref()
+                                == self.selected_mix().map(|m| m.id.as_str())
+                        {
+                            self.spawn_play_tracks_opts(self.mix_tracks.clone(), 0, true, None);
+                        } else if let Some(mix) = self.selected_mix() {
+                            self.spawn_play_mix_id(mix.id.clone(), mix.title.clone(), false);
+                        }
+                    }
+                    KeyCode::Char('z') | KeyCode::Char('S') => {
+                        if !self.mix_tracks.is_empty()
+                            && self.loaded_mix_id.as_deref()
+                                == self.selected_mix().map(|m| m.id.as_str())
+                        {
+                            self.spawn_play_tracks_opts(
+                                self.mix_tracks.clone(),
+                                0,
+                                true,
+                                Some(true),
+                            );
+                        } else if let Some(mix) = self.selected_mix() {
+                            self.spawn_play_mix_id(mix.id.clone(), mix.title.clone(), true);
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        if !self.mix_tracks.is_empty() {
+                            self.spawn_append_tracks(self.mix_tracks.clone());
+                        }
+                    }
+                    _ => {}
+                },
+                MixPane::Tracks => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.mix_track_selected = self.mix_track_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if self.mix_track_selected + 1 < self.mix_tracks.len() {
+                            self.mix_track_selected += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if !self.mix_tracks.is_empty() {
+                            self.spawn_play_tracks_opts(
+                                self.mix_tracks.clone(),
+                                self.mix_track_selected,
+                                true,
+                                None,
+                            );
+                        }
+                    }
+                    KeyCode::Char('z') | KeyCode::Char('S') => {
+                        if !self.mix_tracks.is_empty() {
+                            self.spawn_play_tracks_opts(
+                                self.mix_tracks.clone(),
+                                self.mix_track_selected,
+                                true,
+                                Some(true),
+                            );
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        if let Some(track) = self.mix_tracks.get(self.mix_track_selected).cloned() {
+                            self.spawn_append_tracks(vec![track]);
+                        }
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('f') => {
+                        if let Some(track) = self.mix_tracks.get(self.mix_track_selected) {
+                            self.spawn_toggle_like(track.id);
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some(track) = self.mix_tracks.get(self.mix_track_selected).cloned() {
+                            let label =
+                                format!("{} — {}", track.title, artists_line(&track.artists));
+                            self.spawn_track_radio(track.id, label);
+                        }
+                    }
+                    _ => {}
+                },
+            },
+        }
+    }
+
     fn handle_queue_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.screen = Screen::MainMenu,
@@ -1057,6 +1291,13 @@ impl App {
                     } else {
                         self.set_error("No active player.");
                     }
+                }
+            }
+            KeyCode::Char('z') => self.player_toggle_shuffle(),
+            KeyCode::Char('r') => {
+                if let Some(item) = self.player.queue.get(self.queue_selected).cloned() {
+                    let label = format!("{} — {}", item.title, item.artist);
+                    self.spawn_track_radio(item.track_id, label);
                 }
             }
             KeyCode::Char('s') => self.player_stop(),
@@ -1550,6 +1791,23 @@ impl App {
         }
     }
 
+    fn player_toggle_shuffle(&mut self) {
+        match PlayerClient::connect() {
+            Ok(mut p) => match p.set_shuffle(None) {
+                Ok(active) => {
+                    self.player.shuffle = active;
+                    self.on_tick();
+                    self.set_info(format!(
+                        "Queue shuffle: {}",
+                        if active { "ON ⇄" } else { "OFF" }
+                    ));
+                }
+                Err(e) => self.set_error(format!("Could not toggle shuffle: {e}")),
+            },
+            Err(_) => self.set_info("No active player."),
+        }
+    }
+
     // --- Background async workers ---
 
     pub fn maybe_trigger_lyrics_fetch(&mut self) {
@@ -1894,6 +2152,16 @@ impl App {
     }
 
     fn spawn_play_tracks(&mut self, tracks: Vec<Track>, start_index: usize, open_player: bool) {
+        self.spawn_play_tracks_opts(tracks, start_index, open_player, None);
+    }
+
+    fn spawn_play_tracks_opts(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        open_player: bool,
+        shuffle: Option<bool>,
+    ) {
         if !self.require_login_toast() {
             return;
         }
@@ -1909,13 +2177,122 @@ impl App {
         let quality = self.quality;
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
-            let res = player::play_tracks(&tracks, quality, start_index)
+            let res = player::play_tracks(&tracks, quality, start_index, shuffle)
                 .map(|metas| {
                     let idx = start_index.min(metas.len().saturating_sub(1));
                     let cur = &metas[idx];
-                    format!("Playing: {} — {}", cur.title, cur.artist)
+                    format!(
+                        "Playing: {} — {}{}",
+                        cur.title,
+                        cur.artist,
+                        if shuffle == Some(true) { " (shuffled)" } else { "" }
+                    )
                 })
                 .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_load_mixes(&mut self) {
+        self.mixes_loading = true;
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => api::fetch_user_mixes(&config, &client)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::MixesLoaded(res));
+        });
+    }
+
+    fn spawn_load_mix_tracks(&mut self, mix_id: String) {
+        self.loaded_mix_id = Some(mix_id.clone());
+        self.mix_tracks_loading = true;
+        self.mix_tracks.clear();
+        self.mix_track_selected = 0;
+
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => api::fetch_mix_tracks(&config, &client, &mix_id)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::MixTracksLoaded { mix_id, result });
+        });
+    }
+
+    fn spawn_play_mix_id(&mut self, mix_id: String, mix_title: String, shuffle: bool) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Loading mix \"{mix_title}\"…"));
+        self.open_screen(Screen::Player);
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match api::fetch_mix_tracks(&config, &client, &mix_id).await {
+                    Ok(tracks) => tokio::task::spawn_blocking(move || {
+                        player::play_tracks(
+                            &tracks,
+                            quality,
+                            0,
+                            if shuffle { Some(true) } else { None },
+                        )
+                        .map(|metas| {
+                            format!(
+                                "Playing \"{mix_title}\" ({} tracks{})",
+                                metas.len(),
+                                if shuffle { ", shuffled" } else { "" }
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_track_radio(&mut self, track_id: u64, seed_label: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Starting Track Radio for {seed_label}…"));
+        self.open_screen(Screen::Player);
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match api::fetch_track_radio(&config, &client, track_id, 50).await {
+                    Ok(tracks) => tokio::task::spawn_blocking(move || {
+                        player::play_tracks(&tracks, quality, 0, None)
+                            .map(|metas| {
+                                format!(
+                                    "Track Radio ({seed_label}) — {} tracks queued",
+                                    metas.len()
+                                )
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
             let _ = tx.send(BgEvent::PlaybackStarted(res));
         });
     }
@@ -1936,7 +2313,7 @@ impl App {
                     .await
                 {
                     Ok(page) => tokio::task::spawn_blocking(move || {
-                        player::play_tracks(&page.items, quality, 0)
+                        player::play_tracks(&page.items, quality, 0, None)
                             .map(|metas| format!("Playing playlist ({} tracks)", metas.len()))
                             .map_err(|e| format!("{e:#}"))
                     })

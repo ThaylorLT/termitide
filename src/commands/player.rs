@@ -8,29 +8,46 @@ use serde_json::{json, Value};
 use tidalrs::{AudioQuality, TidalClient};
 
 pub async fn play(
+    config: &Config,
     client: &TidalClient,
     args: &PlayArgs,
     quality: AudioQuality,
 ) -> Result<()> {
-    let tracks = collect_tracks(client, args).await?;
-    let metas = play_tracks(&tracks, quality, 0)?;
+    let tracks = collect_tracks(config, client, args).await?;
+    let metas = play_tracks(
+        &tracks,
+        quality,
+        0,
+        if args.shuffle { Some(true) } else { None },
+    )?;
 
     let first = &metas[0];
     println!("Playing: {} — {}", first.title, first.artist);
     if metas.len() > 1 {
-        println!("Queued {} tracks.", metas.len());
+        println!(
+            "Queued {} tracks{}.",
+            metas.len(),
+            if args.shuffle { " (shuffled)" } else { "" }
+        );
     }
     Ok(())
 }
 
 pub async fn queue_add(
+    config: &Config,
     client: &TidalClient,
     args: &PlayArgs,
     quality: AudioQuality,
 ) -> Result<()> {
-    let tracks = collect_tracks(client, args).await?;
+    let tracks = collect_tracks(config, client, args).await?;
     let metas = append_tracks(&tracks, quality)?;
     println!("Queued {} track(s).", metas.len());
+    Ok(())
+}
+
+pub fn shuffle(enabled: Option<bool>) -> Result<()> {
+    let active = PlayerClient::connect()?.set_shuffle(enabled)?;
+    println!("Queue shuffle: {}.", if active { "ON" } else { "OFF" });
     Ok(())
 }
 
@@ -104,6 +121,7 @@ pub fn status(json_output: bool) -> Result<()> {
         return crate::output::print_json(&json!({
             "paused": snap.paused,
             "buffering": snap.buffering,
+            "shuffle": snap.shuffle,
             "position_seconds": snap.position_secs,
             "volume": snap.volume,
             "queue_index": snap.queue_index.map(Value::from).unwrap_or(Value::Null),
@@ -123,8 +141,9 @@ pub fn status(json_output: bool) -> Result<()> {
             } else {
                 "▶"
             };
+            let shuffle_tag = if snap.shuffle { " [⇄ SHUFFLE]" } else { "" };
             println!(
-                "{icon} {} — {} [{elapsed}/{}] ({}/{} in queue)",
+                "{icon} {} — {} [{elapsed}/{}] ({}/{} in queue){shuffle_tag}",
                 track.title,
                 track.artist,
                 fmt_duration(track.duration),

@@ -13,8 +13,8 @@ mod tui;
 
 use clap::Parser;
 use cli::{
-    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, PlayerCommand, PlaylistCommand,
-    QueueCommand, ToggleState,
+    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand, PlayerCommand,
+    PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
 };
 use error::CliError;
 use tui::app::Screen;
@@ -60,11 +60,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
 
     match command {
-        Command::Tui { player, playlists } => {
+        Command::Tui {
+            player,
+            playlists,
+            mixes,
+        } => {
             let start = if player {
                 Screen::Player
             } else if playlists {
                 Screen::Playlists
+            } else if mixes {
+                Screen::Mixes
             } else {
                 Screen::MainMenu
             };
@@ -84,12 +90,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Play(args) => {
             let client = api::authenticated_client(&config)?;
-            commands::player::play(&client, &args, quality).await?;
+            commands::player::play(&config, &client, &args, quality).await?;
         }
         Command::Player { command } => match command {
             PlayerCommand::Play(args) => {
                 let client = api::authenticated_client(&config)?;
-                commands::player::play(&client, &args, quality).await?;
+                commands::player::play(&config, &client, &args, quality).await?;
             }
             PlayerCommand::Window => {
                 tui::run(config, quality, quality_label, Screen::Player).await?;
@@ -104,10 +110,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             PlayerCommand::Status => commands::player::status(json)?,
             PlayerCommand::Lyrics => commands::player::show_lyrics(&config, json).await?,
             PlayerCommand::Volume { level } => commands::player::volume(level)?,
+            PlayerCommand::Shuffle { state } => {
+                let flag = state.map(|s| matches!(s, ToggleState::On));
+                commands::player::shuffle(flag)?;
+            }
             PlayerCommand::Queue { command } => match command {
                 Some(QueueCommand::Add(args)) => {
                     let client = api::authenticated_client(&config)?;
-                    commands::player::queue_add(&client, &args, quality).await?;
+                    commands::player::queue_add(&config, &client, &args, quality).await?;
+                }
+                Some(QueueCommand::Shuffle { state }) => {
+                    let flag = state.map(|s| matches!(s, ToggleState::On));
+                    commands::player::shuffle(flag)?;
                 }
                 None => commands::player::queue_show(json)?,
             },
@@ -141,6 +155,43 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 PlaylistCommand::Remove { id, track } => {
                     commands::playlist::remove(&client, &id, track).await?
+                }
+            }
+        }
+        Command::Mix { command } => {
+            let client = api::authenticated_client(&config)?;
+            match command {
+                MixCommand::List => commands::mix::list(&config, &client, json).await?,
+                MixCommand::Show { id } => commands::mix::show(&config, &client, &id, json).await?,
+                MixCommand::Play { id, shuffle } => {
+                    commands::mix::play(&config, &client, &id, quality, shuffle).await?
+                }
+            }
+        }
+        Command::Radio { command } => {
+            let client = api::authenticated_client(&config)?;
+            match command {
+                RadioCommand::Track {
+                    target,
+                    limit,
+                    shuffle,
+                    list_only,
+                } => {
+                    commands::radio::track_radio(
+                        &config, &client, &target, limit, quality, shuffle, list_only, json,
+                    )
+                    .await?
+                }
+                RadioCommand::Artist {
+                    target,
+                    limit,
+                    shuffle,
+                    list_only,
+                } => {
+                    commands::radio::artist_radio(
+                        &config, &client, &target, limit, quality, shuffle, list_only, json,
+                    )
+                    .await?
                 }
             }
         }

@@ -18,6 +18,11 @@ Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https:/
   - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)
   - Search TIDAL and add tracks directly to a playlist (`+`), add the currently playing track (`t`), or remove tracks (`d`)
   - Play an entire playlist (`P`), play starting from a specific track (`Enter`), or append to queue (`a`)
+- **TIDAL Mixes & Radio** (Main Menu `[3]` or `termitide tui --mixes`):
+  - Browse and play your personalized TIDAL mixes (`My Mixes`, `My Daily Discovery`, Artist/Track Mixes) via `termitide mix list|show|play` or the interactive Mixes TUI view
+  - Launch **Track Radio** or **Artist Radio** (`termitide radio track|artist`, or press `r` on any track in the Player Window, Mixes, Search, or Queue)
+- **Reversible Queue Shuffle**:
+  - Toggle shuffle live (`termitide player shuffle [on|off]`, `termitide player queue shuffle`, `termitide play --shuffle`, or press `z` in the Player Window / Queue) — keeps the active track playing uninterrupted and restores original order when toggled off
 - **Last.fm Scrobbling & Sync**:
   - Automatic **Now Playing** updates (`track.updateNowPlaying`) and **Scrobbling** (`track.scrobble` following Last.fm's ≥30s track & 50% / 4-minute real playback rule) inside the background audio daemon
   - **Offline Scrobble Queue** (`~/.config/termitide/lastfm_pending.json`): failed scrobbles are saved and automatically retried in batches of up to 50
@@ -76,8 +81,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Global | `m` / `Esc` | Return to **Main Menu** |
 | Global | `Space` | Play / Pause toggle |
 | Global | `Q` / `Ctrl+C` | Quit |
-| Main Menu | `↑`/`↓` or `1`–`6`, `Enter` | Open Player Window, Playlists, Search, Liked Songs, Queue, or Account/Login |
+| Main Menu | `↑`/`↓` or `1`–`7`, `Enter` | Open Player Window, Playlists, Mixes & Radio, Search, Liked Songs, Queue, or Account/Login |
 | Player Window | `n` / `p` | Next / Previous track |
+| Player Window | `z` | Toggle **Queue Shuffle** (`⇄ SHUFFLE`) |
+| Player Window | `r` | Start **Track Radio** from the currently playing track |
 | Player Window | `←` / `→` (`Shift` for ±15s) | Seek ±5s |
 | Player Window | `+` / `-` | Volume up / down |
 | Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`, synced to Last.fm when enabled) |
@@ -88,6 +95,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Playlists | `c` / `e` / `Shift+D` | Create / Edit / Delete playlist |
 | Playlists | `+` / `t` / `d` | Search & add track / Add currently playing track / Remove track |
 | Playlists | `P` / `Enter` / `a` | Play playlist / Play from track / Queue |
+| Mixes & Radio | `Tab` / `←` / `→` | Switch between Mixes & Tracks panes |
+| Mixes & Radio | `Enter` / `P` / `z` | Play mix / Play from track / Play shuffled |
+| Mixes & Radio | `r` / `a` / `l` / `R` | Start Track Radio / Queue / Toggle Like / Refresh mixes |
+| Queue | `Enter` / `z` / `r` | Jump to track / Toggle Shuffle / Start Track Radio |
 | Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
 
 ---
@@ -113,6 +124,14 @@ termitide lastfm sync --pull-loved --dry-run # Preview sync without modifying an
 termitide lastfm recent --limit 15
 termitide lastfm logout
 
+# TIDAL Mixes & Radio
+termitide mix list
+termitide mix show <mix-id>
+termitide mix play <mix-id> [--shuffle]
+termitide radio track                        # Track Radio from currently playing track
+termitide radio track "aphex twin xtal"      # Track Radio by search query or track ID
+termitide radio artist "boards of canada"    # Artist Radio by artist name or artist ID
+
 # Search
 termitide search "aphex twin"
 termitide search "xtal" --type track --json
@@ -120,15 +139,20 @@ termitide search "xtal" --type track --json
 # Built-in Background Playback (no mpv required)
 termitide play "windowlicker"
 termitide play --track 16025251
-termitide play --album 61799588
-termitide play --playlist <uuid>
+termitide play --album 61799588 --shuffle
+termitide play --playlist <uuid> --shuffle
+termitide play --mix <mix-id>
+termitide play --radio-track 16025251
+termitide play --radio-artist 3566039
 termitide player status
 termitide player pause | resume | toggle | next | prev | stop
+termitide player shuffle [on|off]
 termitide player seek +15
 termitide player volume 60
 termitide player lyrics
 termitide player queue
 termitide player queue add "xtal"
+termitide player queue shuffle [on|off]
 
 # Playlists
 termitide playlist list

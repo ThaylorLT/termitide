@@ -124,6 +124,16 @@ fn render_track_card(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
     ];
+    if app.player.shuffle {
+        top_badges.push(Span::raw("  "));
+        top_badges.push(Span::styled(
+            " ⇄ SHUFFLE ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.player.lastfm_enabled {
         top_badges.push(Span::raw("  "));
         if app.player.lastfm_scrobbled {
@@ -259,17 +269,21 @@ fn render_controls_card(f: &mut Frame, app: &App, area: Rect) {
     let hints = Paragraph::new(vec![
         Line::from(vec![
             Span::styled("[Space]", Style::default().fg(ACCENT)),
-            Span::raw(" Play/Pause  "),
+            Span::raw(" Play/Pause "),
             Span::styled("[n/p]", Style::default().fg(ACCENT)),
-            Span::raw(" Next/Prev"),
+            Span::raw(" Skip "),
+            Span::styled("[z]", Style::default().fg(ACCENT)),
+            Span::raw(" Shuffle"),
         ]),
         Line::from(vec![
             Span::styled("[←/→]", Style::default().fg(ACCENT)),
-            Span::raw(" Seek ±5s  "),
+            Span::raw(" Seek "),
             Span::styled("[+/-]", Style::default().fg(ACCENT)),
-            Span::raw(" Vol  "),
+            Span::raw(" Vol "),
+            Span::styled("[r]", Style::default().fg(ACCENT)),
+            Span::raw(" Radio "),
             Span::styled("[a]", Style::default().fg(ACCENT)),
-            Span::raw(" +Playlist"),
+            Span::raw(" +List"),
         ]),
     ]);
     f.render_widget(hints, rows[1]);
