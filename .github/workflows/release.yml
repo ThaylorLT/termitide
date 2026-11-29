@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.3)"
+        required: true
+        default: "v0.3.3"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+          - os: windows-latest
+            target_name: windows-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libdbus-1-dev
+
+      - name: Run tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux assets
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist stage
+          cp target/release/termitide README.md stage/
+          tar -czf "dist/termitide-${TAG}-linux-x86_64.tar.gz" -C stage termitide README.md
+          cp target/release/termitide dist/termitide-linux-x86_64
+
+      - name: Package Windows assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target\release\termitide.exe, README.md -Destination stage\
+          Compress-Archive -Path stage\* -DestinationPath "dist\termitide-$($env:TAG)-windows-x86_64.zip" -Force
+          Copy-Item target\release\termitide.exe -Destination dist\termitide-windows-x86_64.exe
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          NOTES=$(cat <<EOF
+          ## termitide ${TAG}
+
+          Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
+
+          ### Downloads
+          | Platform | Archive | Standalone Binary |
+          |---|---|---|
+          | **Linux (\`x86_64\`)** | \`termitide-${TAG}-linux-x86_64.tar.gz\` | \`termitide-linux-x86_64\` |
+          | **Windows (\`x86_64\`)** | \`termitide-${TAG}-windows-x86_64.zip\` | \`termitide-windows-x86_64.exe\` |
+
+          Verify downloads with \`SHA256SUMS.txt\`.
+
+          ### Quick Start
+          - **Linux:** Extract \`termitide-${TAG}-linux-x86_64.tar.gz\`, run \`chmod +x termitide && ./termitide auth login\`, then \`./termitide\`.
+          - **Windows:** Extract \`termitide-${TAG}-windows-x86_64.zip\`, run \`.\\termitide.exe auth login\`, then \`.\\termitide.exe\`.
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "termitide ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
