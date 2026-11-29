@@ -209,3 +209,10 @@ termitide app play-pause | next | prev
 ## License
 
 Licensed under the **MIT License** (see [Cargo.toml](Cargo.toml)).
+
+---
+
+## Disclaimer
+
+This project was developed with the assistance of AI coding tools under human direction, review, and testing.
+`termitide` is an unofficial, independent client and is not affiliated with, endorsed by, or connected to TIDAL or Last.fm.
