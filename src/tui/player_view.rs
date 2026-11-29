@@ -110,21 +110,40 @@ fn render_track_card(f: &mut Frame, app: &App, area: Rect) {
         track.album.clone()
     };
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                status_badge,
+    let mut top_badges = vec![
+        Span::styled(
+            status_badge,
+            Style::default()
+                .fg(Color::Black)
+                .bg(badge_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            app.quality_label,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if app.player.lastfm_enabled {
+        top_badges.push(Span::raw("  "));
+        if app.player.lastfm_scrobbled {
+            top_badges.push(Span::styled(
+                " ♪ SCROBBLED ",
                 Style::default()
                     .fg(Color::Black)
-                    .bg(badge_color)
+                    .bg(Color::Green)
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                app.quality_label,
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-        ]),
+            ));
+        } else {
+            top_badges.push(Span::styled(
+                " ♪ LAST.FM ",
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+    }
+
+    let mut lines = vec![
+        Line::from(top_badges),
         Line::from(""),
         Line::from(Span::styled(
             track.title.clone(),

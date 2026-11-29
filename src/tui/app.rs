@@ -2,6 +2,7 @@ use crate::api;
 use crate::auth::{self, StoredAuth};
 use crate::commands::playlist::fresh_etag;
 use crate::config::Config;
+use crate::lastfm::{self, LastFmSession};
 use crate::lyrics::{self, LyricsData};
 use crate::output::artists_line;
 use crate::player::{
@@ -119,6 +120,7 @@ pub enum BgEvent {
     PlaybackStarted(Result<String, String>),
     DeviceFlowStarted(Result<(String, String, u64), String>),
     DeviceFlowFinished(Result<StoredAuth, String>),
+    LastFmSynced(Result<String, String>),
 }
 
 pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
@@ -149,7 +151,7 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Account & Login",
-        "Sign in via TIDAL OAuth2 device flow, check session or log out",
+        "Sign in via TIDAL OAuth2 device flow, manage Last.fm sync or log out",
         Screen::Account,
     ),
 ];
@@ -165,9 +167,11 @@ pub struct App {
     pub menu_index: usize,
     pub modal: Option<Modal>,
 
-    // Auth state
+    // Auth & Last.fm state
     pub auth: Option<StoredAuth>,
     pub device_login: DeviceLoginState,
+    pub lastfm: Option<LastFmSession>,
+    pub lastfm_pending: usize,
 
     // Player & Lyrics state
     pub player: PlayerSnapshot,
@@ -214,6 +218,8 @@ impl App {
         tx: mpsc::UnboundedSender<BgEvent>,
     ) -> Self {
         let stored_auth = auth::load().ok().flatten();
+        let stored_lastfm = lastfm::load_session().ok().flatten();
+        let lastfm_pending = lastfm::pending_count();
         PlayerClient::stop_stale_daemon();
         let initial_player = ipc::poll_snapshot();
         let mut app = Self {
@@ -235,6 +241,8 @@ impl App {
             modal: None,
             auth: stored_auth,
             device_login: DeviceLoginState::Idle,
+            lastfm: stored_lastfm,
+            lastfm_pending,
             player: initial_player,
             lyrics: LyricsState::Idle,
             lyrics_scroll: 0,
@@ -548,6 +556,13 @@ impl App {
                     self.set_error(format!("Login error: {e}"));
                 }
             },
+            BgEvent::LastFmSynced(res) => {
+                self.lastfm_pending = lastfm::pending_count();
+                match res {
+                    Ok(msg) => self.set_info(msg),
+                    Err(e) => self.set_error(format!("Last.fm sync failed: {e}")),
+                }
+            }
         }
     }
 
@@ -642,7 +657,11 @@ impl App {
                     self.queue_selected = idx;
                 }
             }
-            Screen::MainMenu | Screen::Account => {}
+            Screen::Account => {
+                self.lastfm = lastfm::load_session().ok().flatten();
+                self.lastfm_pending = lastfm::pending_count();
+            }
+            Screen::MainMenu => {}
         }
     }
 
@@ -1072,6 +1091,50 @@ impl App {
                             self.set_info("Logged out; stored credentials deleted.");
                         }
                         Err(e) => self.set_error(format!("Logout failed: {e}")),
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(mut session) = self.lastfm.clone() {
+                    session.enabled = !session.enabled;
+                    match lastfm::save_session(&session) {
+                        Ok(()) => {
+                            let label = if session.enabled { "ON" } else { "OFF" };
+                            self.lastfm = Some(session);
+                            self.set_info(format!("Last.fm scrobbling: {label}"));
+                        }
+                        Err(e) => self.set_error(format!("Could not update Last.fm config: {e}")),
+                    }
+                }
+            }
+            KeyCode::Char('v') => {
+                if let Some(mut session) = self.lastfm.clone() {
+                    session.sync_loved = !session.sync_loved;
+                    match lastfm::save_session(&session) {
+                        Ok(()) => {
+                            let label = if session.sync_loved { "ON" } else { "OFF" };
+                            self.lastfm = Some(session);
+                            self.set_info(format!("Last.fm loved-track sync: {label}"));
+                        }
+                        Err(e) => self.set_error(format!("Could not update Last.fm config: {e}")),
+                    }
+                }
+            }
+            KeyCode::Char('y') => {
+                if self.lastfm.is_some() {
+                    self.spawn_lastfm_sync();
+                } else {
+                    self.set_error("Last.fm not connected — run `termitide lastfm login`.");
+                }
+            }
+            KeyCode::Char('u') => {
+                if self.lastfm.is_some() {
+                    match lastfm::delete_session() {
+                        Ok(_) => {
+                            self.lastfm = None;
+                            self.set_info("Disconnected Last.fm account.");
+                        }
+                        Err(e) => self.set_error(format!("Could not disconnect Last.fm: {e}")),
                     }
                 }
             }
@@ -1633,6 +1696,20 @@ impl App {
         });
     }
 
+    fn lookup_track_meta(&self, track_id: u64) -> Option<(String, String)> {
+        if let Some(cur) = self.player.current_track() {
+            if cur.track_id == track_id {
+                return Some((cur.artist.clone(), cur.title.clone()));
+            }
+        }
+        for list in [&self.liked_tracks, &self.playlist_tracks, &self.search_results] {
+            if let Some(t) = list.iter().find(|t| t.id == track_id) {
+                return Some((artists_line(&t.artists), t.title.clone()));
+            }
+        }
+        None
+    }
+
     fn spawn_toggle_like(&mut self, track_id: u64) {
         if !self.require_login_toast() {
             return;
@@ -1646,12 +1723,13 @@ impl App {
             self.liked_ids.remove(&track_id);
         }
 
+        let known_meta = self.lookup_track_meta(track_id);
         let config = self.config.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = match api::authenticated_client(&config) {
                 Ok(client) => {
-                    if now_liked {
+                    let tidal_res = if now_liked {
                         client
                             .add_favorite_track(track_id)
                             .await
@@ -1661,7 +1739,29 @@ impl App {
                             .remove_favorite_track(track_id)
                             .await
                             .map_err(|e| format!("{e:#}"))
+                    };
+                    if tidal_res.is_ok() {
+                        if let Ok(Some(session)) = lastfm::load_session() {
+                            if session.enabled && session.sync_loved {
+                                let meta = match known_meta {
+                                    Some(m) => Some(m),
+                                    None => client
+                                        .track(track_id)
+                                        .await
+                                        .ok()
+                                        .map(|t| (artists_line(&t.artists), t.title)),
+                                };
+                                if let Some((artist, title)) = meta {
+                                    let _ = if now_liked {
+                                        lastfm::love_track(&session, &artist, &title).await
+                                    } else {
+                                        lastfm::unlove_track(&session, &artist, &title).await
+                                    };
+                                }
+                            }
+                        }
                     }
+                    tidal_res
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -1670,6 +1770,27 @@ impl App {
                 now_liked,
                 result,
             });
+        });
+    }
+
+    fn spawn_lastfm_sync(&mut self) {
+        self.set_info("Syncing with Last.fm…");
+        let config = self.config.clone();
+        let scrobbles_only = !self.is_logged_in();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = crate::commands::lastfm::run_sync(&config, scrobbles_only, true, false, false)
+                .await
+                .map(|summary| {
+                    format!(
+                        "Last.fm synced: {} scrobble(s) flushed, {} loved pushed ({} already in sync)",
+                        summary.scrobbles_flushed,
+                        summary.loved_pushed,
+                        summary.already_in_sync
+                    )
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::LastFmSynced(res));
         });
     }
 

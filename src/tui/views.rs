@@ -400,6 +400,76 @@ pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
         }
     }
 
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "─── Last.fm Scrobbling & Sync ───",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    if let Some(lfm) = &app.lastfm {
+        let scrobble_span = if lfm.enabled {
+            Span::styled("ON", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("OFF", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        };
+        let love_span = if lfm.sync_loved {
+            Span::styled("ON", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("OFF", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                " ● LAST.FM CONNECTED ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                lfm.username.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Scrobbling: ", Style::default().fg(Color::DarkGray)),
+            scrobble_span,
+            Span::raw("   │   "),
+            Span::styled("Loved Sync: ", Style::default().fg(Color::DarkGray)),
+            love_span,
+            Span::raw("   │   "),
+            Span::styled("Pending Queue: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                app.lastfm_pending.to_string(),
+                Style::default().fg(Color::White),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("[s]", Style::default().fg(ACCENT)),
+            Span::raw(" Toggle Scrobbling   "),
+            Span::styled("[v]", Style::default().fg(ACCENT)),
+            Span::raw(" Toggle Loved Sync   "),
+            Span::styled("[y]", Style::default().fg(ACCENT)),
+            Span::raw(" Sync Now   "),
+            Span::styled("[u]", Style::default().fg(Color::Red)),
+            Span::raw(" Disconnect"),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Last.fm not connected.",
+            Style::default().fg(Color::Gray),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Run `termitide lastfm login` in your shell to enable scrobbling & loved-track sync.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
     let p = Paragraph::new(lines)
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: false });

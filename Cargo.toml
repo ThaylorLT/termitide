@@ -1,6 +1,6 @@
 [package]
 name = "termitide"
-version = "0.3.3"
+version = "0.4.0-dev"
 edition = "2021"
 description = "Self-contained Linux & Windows CLI + interactive TUI for TIDAL with built-in audio playback (no mpv or external players required)"
 license = "MIT"
@@ -14,6 +14,7 @@ symphonia = { version = "0.5", default-features = false, features = ["flac", "aa
 rodio = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+md-5 = "0.10"
 dirs = "6"
 anyhow = "1"
 thiserror = "2"

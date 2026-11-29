@@ -13,6 +13,8 @@ pub struct Config {
     pub quality: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+    pub lastfm_api_key: Option<String>,
+    pub lastfm_api_secret: Option<String>,
 }
 
 /// Config directory (`~/.config/termitide` on Linux, `%APPDATA%\termitide` on Windows).
@@ -29,6 +31,14 @@ pub fn tokens_path() -> Result<PathBuf> {
 
 pub fn config_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.json"))
+}
+
+pub fn lastfm_session_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("lastfm.json"))
+}
+
+pub fn lastfm_pending_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("lastfm_pending.json"))
 }
 
 /// Runtime state directory (`$XDG_RUNTIME_DIR/termitide` on Linux, `%LOCALAPPDATA%\termitide\run` on Windows).
@@ -75,6 +85,24 @@ impl Config {
             .ok()
             .or_else(|| self.client_secret.clone())
             .unwrap_or_else(|| DEFAULT_CLIENT_SECRET.to_string())
+    }
+
+    pub fn lastfm_api_key(&self) -> Option<String> {
+        std::env::var("LASTFM_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| self.lastfm_api_key.clone().filter(|v| !v.trim().is_empty()))
+    }
+
+    pub fn lastfm_api_secret(&self) -> Option<String> {
+        std::env::var("LASTFM_API_SECRET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                self.lastfm_api_secret
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+            })
     }
 
     pub fn quality(&self, cli_override: Option<crate::cli::Quality>) -> tidalrs::AudioQuality {

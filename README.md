@@ -18,6 +18,11 @@ Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https:/
   - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)
   - Search TIDAL and add tracks directly to a playlist (`+`), add the currently playing track (`t`), or remove tracks (`d`)
   - Play an entire playlist (`P`), play starting from a specific track (`Enter`), or append to queue (`a`)
+- **Last.fm Scrobbling & Sync**:
+  - Automatic **Now Playing** updates (`track.updateNowPlaying`) and **Scrobbling** (`track.scrobble` following Last.fm's ≥30s track & 50% / 4-minute real playback rule) inside the background audio daemon
+  - **Offline Scrobble Queue** (`~/.config/termitide/lastfm_pending.json`): failed scrobbles are saved and automatically retried in batches of up to 50
+  - **Loved-Track Sync**: liking/unliking tracks in the TUI or CLI automatically syncs to Last.fm (`track.love`/`track.unlove`), plus manual push/pull sync via `termitide lastfm sync`
+  - Live `♪ LAST.FM` / `♪ SCROBBLED` indicator in the Player Window and management toggles in the Account screen
 
 ---
 
@@ -75,7 +80,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Player Window | `n` / `p` | Next / Previous track |
 | Player Window | `←` / `→` (`Shift` for ±15s) | Seek ±5s |
 | Player Window | `+` / `-` | Volume up / down |
-| Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`) |
+| Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`, synced to Last.fm when enabled) |
 | Player Window | `a` | Add current track to a playlist |
 | Player Window | `↑` / `↓`, `c` | Scroll lyrics / re-enable auto-sync |
 | Player Window | `s` | Stop playback |
@@ -83,6 +88,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Playlists | `c` / `e` / `Shift+D` | Create / Edit / Delete playlist |
 | Playlists | `+` / `t` / `d` | Search & add track / Add currently playing track / Remove track |
 | Playlists | `P` / `Enter` / `a` | Play playlist / Play from track / Queue |
+| Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
 
 ---
 
@@ -93,6 +99,19 @@ cargo build --release --target x86_64-pc-windows-gnu
 termitide auth login
 termitide auth status
 termitide auth logout
+
+# Last.fm Scrobbling & Sync
+# (Create a free API key at https://www.last.fm/api/account/create)
+termitide lastfm login --api-key <KEY> --api-secret <SECRET>
+termitide lastfm status
+termitide lastfm enable | disable
+termitide lastfm love-sync on | off
+termitide lastfm sync                        # Flush offline scrobbles + push TIDAL likes -> Last.fm
+termitide lastfm sync --scrobbles-only       # Flush queued offline scrobbles only
+termitide lastfm sync --pull-loved           # Pull Last.fm loved tracks -> TIDAL Liked Songs
+termitide lastfm sync --pull-loved --dry-run # Preview sync without modifying anything
+termitide lastfm recent --limit 15
+termitide lastfm logout
 
 # Search
 termitide search "aphex twin"

@@ -89,6 +89,11 @@ pub enum Command {
         #[command(subcommand)]
         command: FavoritesCommand,
     },
+    /// Sync scrobbles and loved tracks with Last.fm
+    Lastfm {
+        #[command(subcommand)]
+        command: LastfmCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -239,4 +244,56 @@ pub struct FavoriteItem {
     pub album: Option<u64>,
     #[arg(long)]
     pub artist: Option<u64>,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+pub enum ToggleState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+pub enum LastfmCommand {
+    /// Connect your Last.fm account via browser authorization
+    Login {
+        /// Last.fm API key (or set LASTFM_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Last.fm shared secret (or set LASTFM_API_SECRET)
+        #[arg(long)]
+        api_secret: Option<String>,
+    },
+    /// Disconnect Last.fm and delete stored session credentials
+    Logout,
+    /// Show Last.fm connection, scrobbling state, and pending offline scrobbles
+    Status,
+    /// Enable automatic scrobbling
+    Enable,
+    /// Pause automatic scrobbling without disconnecting your account
+    Disable,
+    /// Toggle automatic syncing of TIDAL Liked Songs to Last.fm Loved Tracks
+    LoveSync {
+        #[arg(value_enum)]
+        state: ToggleState,
+    },
+    /// Flush queued offline scrobbles and sync loved tracks between TIDAL and Last.fm
+    Sync {
+        /// Only flush queued offline scrobbles without syncing loved tracks
+        #[arg(long, conflicts_with_all = ["push_loved", "pull_loved"])]
+        scrobbles_only: bool,
+        /// Push TIDAL Liked Songs to Last.fm Loved Tracks
+        #[arg(long)]
+        push_loved: bool,
+        /// Pull Last.fm Loved Tracks into TIDAL Liked Songs (matches by artist & title)
+        #[arg(long)]
+        pull_loved: bool,
+        /// Show what would be synced without modifying TIDAL or Last.fm
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show your recent Last.fm scrobbles
+    Recent {
+        #[arg(long, default_value = "15")]
+        limit: u32,
+    },
 }

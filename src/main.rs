@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod desktop;
 mod error;
+mod lastfm;
 mod lyrics;
 mod output;
 mod player;
@@ -12,7 +13,8 @@ mod tui;
 
 use clap::Parser;
 use cli::{
-    AuthCommand, Cli, Command, FavoritesCommand, PlayerCommand, PlaylistCommand, QueueCommand,
+    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, PlayerCommand, PlaylistCommand,
+    QueueCommand, ToggleState,
 };
 use error::CliError;
 use tui::app::Screen;
@@ -154,6 +156,29 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             }
         }
+        Command::Lastfm { command } => match command {
+            LastfmCommand::Login {
+                api_key,
+                api_secret,
+            } => commands::lastfm::login(&config, api_key, api_secret).await?,
+            LastfmCommand::Logout => commands::lastfm::logout()?,
+            LastfmCommand::Status => commands::lastfm::status(json)?,
+            LastfmCommand::Enable => commands::lastfm::set_enabled(true)?,
+            LastfmCommand::Disable => commands::lastfm::set_enabled(false)?,
+            LastfmCommand::LoveSync { state } => {
+                commands::lastfm::set_love_sync(matches!(state, ToggleState::On))?
+            }
+            LastfmCommand::Sync {
+                scrobbles_only,
+                push_loved,
+                pull_loved,
+                dry_run,
+            } => {
+                commands::lastfm::sync(&config, scrobbles_only, push_loved, pull_loved, dry_run)
+                    .await?
+            }
+            LastfmCommand::Recent { limit } => commands::lastfm::recent(limit, json).await?,
+        },
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use crate::api;
 use crate::config::{self, Config};
+use crate::lastfm::{self, PendingScrobble, ScrobbleTracker};
 use crate::player::decoder::{self, SymphoniaSource};
 use crate::player::ipc::{
     cleanup_runtime_files, write_daemon_info, DaemonInfo, DaemonRequest, DaemonResponse,
@@ -8,7 +9,7 @@ use crate::player::ipc::{
 use crate::player::queue::{self, QueueItem};
 use anyhow::{anyhow, Context, Result};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tidalrs::AudioQuality;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -308,6 +309,7 @@ struct DaemonState {
     generation: u64,
     consecutive_errors: usize,
     last_error: Option<String>,
+    scrobbler: Option<ScrobbleTracker>,
 }
 
 impl DaemonState {
@@ -324,6 +326,7 @@ impl DaemonState {
             generation: 0,
             consecutive_errors: 0,
             last_error: None,
+            scrobbler: None,
         }
     }
 
@@ -334,6 +337,11 @@ impl DaemonState {
             .and_then(|i| self.queue.get(i))
             .map(|t| t.duration as f64)
             .unwrap_or(0.0);
+        let lastfm_enabled = lastfm::load_session()
+            .ok()
+            .flatten()
+            .map(|s| s.enabled)
+            .unwrap_or(false);
 
         PlayerSnapshot {
             running: true,
@@ -349,8 +357,59 @@ impl DaemonState {
             queue_index: self.current_index,
             queue: self.queue.clone(),
             last_error: self.last_error.clone(),
+            lastfm_enabled,
+            lastfm_scrobbled: self.scrobbler.as_ref().map(|t| t.scrobbled).unwrap_or(false),
+            lastfm_pending: lastfm::pending_count(),
         }
     }
+}
+
+fn spawn_lastfm_now_playing(track: QueueItem) {
+    tokio::spawn(async move {
+        let Ok(Some(session)) = lastfm::load_session() else {
+            return;
+        };
+        if !session.enabled {
+            return;
+        }
+        if let Err(e) = lastfm::update_now_playing(&session, &track).await {
+            log_daemon_error(&format!(
+                "lastfm updateNowPlaying failed for \"{}\": {e:#}",
+                track.title
+            ));
+        }
+        if lastfm::pending_count() > 0 {
+            if let Err(e) = lastfm::flush_pending(&session).await {
+                log_daemon_error(&format!("lastfm flush_pending failed: {e:#}"));
+            }
+        }
+    });
+}
+
+fn spawn_lastfm_scrobble(item: PendingScrobble) {
+    tokio::spawn(async move {
+        let Ok(Some(session)) = lastfm::load_session() else {
+            return;
+        };
+        if !session.enabled {
+            return;
+        }
+        match lastfm::scrobble_or_queue(&session, item.clone()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                log_daemon_error(&format!(
+                    "lastfm scrobble queued offline for \"{}\"",
+                    item.track
+                ));
+            }
+            Err(e) => {
+                log_daemon_error(&format!(
+                    "lastfm scrobble failed for \"{}\": {e:#}",
+                    item.track
+                ));
+            }
+        }
+    });
 }
 
 fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
@@ -361,6 +420,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
                 s.current_index = None;
                 s.paused = true;
                 s.buffering = false;
+                s.scrobbler = None;
                 s.audio.stop_track();
                 return;
             };
@@ -370,6 +430,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
             s.paused = false;
             s.buffering = true;
             s.last_error = None;
+            s.scrobbler = None;
             s.audio.set_generation(generation);
             (
                 generation,
@@ -391,6 +452,9 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
         match result {
             Ok(()) => {
                 s.consecutive_errors = 0;
+                s.scrobbler = Some(ScrobbleTracker::new(track.clone()));
+                drop(s);
+                spawn_lastfm_now_playing(track);
             }
             Err(e) => {
                 s.consecutive_errors += 1;
@@ -570,19 +634,33 @@ pub async fn run_daemon(config: Config) -> Result<()> {
     let state = Arc::new(Mutex::new(DaemonState::new(config, Arc::clone(&audio))));
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
-    // Track-completion auto-advance watcher.
+    // Track-completion auto-advance & Last.fm scrobble watcher.
     let watcher_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
         loop {
             interval.tick().await;
-            let next_to_load = {
+            let (next_to_load, scrobble_ready) = {
                 let mut s = watcher_state.lock().await;
                 if s.buffering || s.paused || s.current_index.is_none() {
-                    None
+                    if let Some(scrobbler) = s.scrobbler.as_mut() {
+                        scrobbler.pause();
+                    }
+                    (None, None)
                 } else {
+                    let now = Instant::now();
+                    let mut ready = s
+                        .scrobbler
+                        .as_mut()
+                        .and_then(|sc| sc.tick_playing(now));
                     let poll = s.audio.poll().await;
-                    if poll.track_finished {
+                    let next = if poll.track_finished {
+                        if ready.is_none() {
+                            ready = s
+                                .scrobbler
+                                .as_mut()
+                                .and_then(|sc| sc.on_track_finished(Instant::now()));
+                        }
                         if let Some(cur) = s.current_index {
                             if cur + 1 < s.queue.len() {
                                 Some(cur + 1)
@@ -595,9 +673,13 @@ pub async fn run_daemon(config: Config) -> Result<()> {
                         }
                     } else {
                         None
-                    }
+                    };
+                    (next, ready)
                 }
             };
+            if let Some(scrobble) = scrobble_ready {
+                spawn_lastfm_scrobble(scrobble);
+            }
             if let Some(next_idx) = next_to_load {
                 spawn_load_track(Arc::clone(&watcher_state), next_idx);
             }
@@ -709,6 +791,9 @@ async fn process_request(
         DaemonRequest::Pause => {
             let mut s = state.lock().await;
             s.paused = true;
+            if let Some(sc) = s.scrobbler.as_mut() {
+                sc.pause();
+            }
             s.audio.pause();
             DaemonResponse::Ok
         }
@@ -722,6 +807,9 @@ async fn process_request(
             let mut s = state.lock().await;
             s.paused = !s.paused;
             if s.paused {
+                if let Some(sc) = s.scrobbler.as_mut() {
+                    sc.pause();
+                }
                 s.audio.pause();
             } else {
                 s.audio.resume();

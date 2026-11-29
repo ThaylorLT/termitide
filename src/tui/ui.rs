@@ -655,6 +655,9 @@ mod tests {
                 duration: 200,
             }],
             last_error: None,
+            lastfm_enabled: true,
+            lastfm_scrobbled: true,
+            lastfm_pending: 0,
         };
         app.lyrics = LyricsState::Loaded(LyricsData {
             track_id: 16025251,
@@ -669,6 +672,7 @@ mod tests {
         assert!(liked_screen.contains("Windowlicker"));
         assert!(liked_screen.contains("Aphex Twin"));
         assert!(liked_screen.contains("IN LIKED SONGS"));
+        assert!(liked_screen.contains("SCROBBLED"));
         assert!(liked_screen.contains("Play Progression"));
         assert!(liked_screen.contains("1:15"));
         assert!(liked_screen.contains("3:20"));
@@ -680,6 +684,33 @@ mod tests {
         app.liked_ids.remove(&16025251);
         let unliked_screen = render_to_string(&app, 110, 32);
         assert!(unliked_screen.contains("Not in Liked Songs"));
+    }
+
+    #[tokio::test]
+    async fn account_screen_shows_lastfm_sync_status() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Account,
+            tx,
+        );
+        app.lastfm = Some(crate::lastfm::LastFmSession {
+            username: "scrobbler_dev".into(),
+            session_key: "sk".into(),
+            api_key: "key".into(),
+            api_secret: "sec".into(),
+            enabled: true,
+            sync_loved: true,
+        });
+        app.lastfm_pending = 2;
+
+        let screen = render_to_string(&app, 110, 34);
+        assert!(screen.contains("Last.fm Scrobbling & Sync"));
+        assert!(screen.contains("LAST.FM CONNECTED"));
+        assert!(screen.contains("scrobbler_dev"));
+        assert!(screen.contains("Toggle Scrobbling"));
     }
 
     #[tokio::test]

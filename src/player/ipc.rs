@@ -26,6 +26,12 @@ pub struct PlayerSnapshot {
     pub queue_index: Option<usize>,
     pub queue: Vec<queue::QueueItem>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub lastfm_enabled: bool,
+    #[serde(default)]
+    pub lastfm_scrobbled: bool,
+    #[serde(default)]
+    pub lastfm_pending: usize,
 }
 
 impl Default for PlayerSnapshot {
@@ -40,6 +46,9 @@ impl Default for PlayerSnapshot {
             queue_index: None,
             queue: Vec::new(),
             last_error: None,
+            lastfm_enabled: false,
+            lastfm_scrobbled: false,
+            lastfm_pending: 0,
         }
     }
 }
@@ -345,6 +354,13 @@ pub fn poll_snapshot() -> PlayerSnapshot {
         queue_index: None,
         queue: queue::load(),
         last_error: None,
+        lastfm_enabled: crate::lastfm::load_session()
+            .ok()
+            .flatten()
+            .map(|s| s.enabled)
+            .unwrap_or(false),
+        lastfm_scrobbled: false,
+        lastfm_pending: crate::lastfm::pending_count(),
     }
 }
 
@@ -399,6 +415,9 @@ mod tests {
                 duration: 240,
             }],
             last_error: None,
+            lastfm_enabled: false,
+            lastfm_scrobbled: false,
+            lastfm_pending: 0,
         };
         assert!((snap.progress_ratio() - 0.25).abs() < 1e-6);
 
