@@ -1,18 +1,44 @@
-# termitide (Linux & Windows)
+<div align="center">
 
-Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https://tidal.com), built in Rust and modeled after [Nicolas1912i/TidalCLI](https://github.com/Nicolas1912i/TidalCLI) — with **built-in native audio playback (Windows WASAPI / Linux ALSA, PulseAudio & PipeWire via `rodio` + `symphonia`)**. **No `mpv` or any other external player is required.**
+# ◆ termitide
+
+**Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https://tidal.com)**
+with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL Mixes & Radio**, and **reversible queue shuffle**.
+*No `mpv` or external audio player required.*
+
+[![Latest Release](https://img.shields.io/github/v/release/ThaylorLT/termitide?style=flat-square&color=39c5cf)](https://github.com/ThaylorLT/termitide/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-8b949e?style=flat-square)](https://github.com/ThaylorLT/termitide/releases/latest)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org/)
+
+<br/>
+
+![termitide Player Window](docs/screenshots/player-window.svg)
+
+</div>
+
+---
+
+## Screenshots
+
+### Main Menu
+![termitide Main Menu](docs/screenshots/main-menu.svg)
+
+### TIDAL Mixes & Radio
+![termitide Mixes & Radio](docs/screenshots/mixes-radio.svg)
+
+---
 
 ## Features
 
-- **Zero external player dependencies**: Streams and decodes TIDAL audio (FLAC, FLAC-in-MP4, AAC/MP4, MP3, Vorbis, WAV) directly in-process via pure-Rust `symphonia` + `rodio`. Playback runs in a detached background daemon (`termitide __daemon`) over local loopback IPC (`127.0.0.1`), so music keeps playing even after closing your terminal.
-- **Same OAuth2 Device Flow login & token storage** (`termitide auth login`, `~/.config/termitide/tokens.json` with `0600` permissions on Linux / `%APPDATA%\termitide\tokens.json` on Windows, automatic token refresh, plus interactive device-flow login right inside the TUI).
-- **Full CLI compatibility** with TidalCLI controls (`search`, `play`, `player pause/resume/toggle/next/prev/seek/stop/status/volume/queue/lyrics`, `playlist`, `favorites`, `app`).
-- **Interactive Main Menu** (run `termitide` / `termitide.exe` with no arguments, or `termitide tui`).
+- **Zero external player dependencies**: Streams and decodes TIDAL audio (FLAC, FLAC-in-MP4, AAC/MP4, MP3, Vorbis, WAV) directly in-process via pure-Rust `symphonia` + `rodio` (Windows WASAPI / Linux ALSA, PulseAudio & PipeWire). Playback runs in a detached background daemon (`termitide __daemon`) over local loopback IPC (`127.0.0.1`), so music keeps playing even after closing your terminal.
+- **Lightweight native Rust footprint**: The TUI uses ~15 MB RAM (no Electron or browser engine).
+- **OAuth2 Device Flow login & secure token storage**: `termitide auth login` stores tokens in `~/.config/termitide/tokens.json` (`0600` permissions on Linux) / `%APPDATA%\termitide\tokens.json` on Windows with automatic token refresh, plus interactive login right inside the TUI.
 - **Dedicated Player Window** (Main Menu `[1]`, press `[w]` anywhere, or `termitide player window`):
   - **Synced & Plain Lyrics** (TIDAL `/v1/tracks/{id}/lyrics` with automatic `lrclib.net` fallback; highlights and auto-scrolls the active LRC line in real time)
   - **Live Play Progression** (real-time progress bar, elapsed/remaining/total time, interactive seeking `←`/`→`)
   - **Liked Songs Indicator & Toggle** (`♥ IN LIKED SONGS` / `♡ NOT IN LIKED SONGS`, press `[l]` to like/unlike instantly)
-  - **Playback & Volume Controls** (`Space`, `n`/`p`, `←`/`→`, `+`/`-`, `a` to add to playlist, `s` to stop)
+  - **Live Status Badges** (`▶ PLAYING`, quality tier, `⇄ SHUFFLE`, `♪ LAST.FM` / `♪ SCROBBLED`)
 - **Interactive Playlist Manager** (Main Menu `[2]` or `termitide tui --playlists`):
   - Browse all your playlists & inspect tracks (with `♥` liked indicators)
   - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)
@@ -27,22 +53,28 @@ Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https:/
   - Automatic **Now Playing** updates (`track.updateNowPlaying`) and **Scrobbling** (`track.scrobble` following Last.fm's ≥30s track & 50% / 4-minute real playback rule) inside the background audio daemon
   - **Offline Scrobble Queue** (`~/.config/termitide/lastfm_pending.json`): failed scrobbles are saved and automatically retried in batches of up to 50
   - **Loved-Track Sync**: liking/unliking tracks in the TUI or CLI automatically syncs to Last.fm (`track.love`/`track.unlove`), plus manual push/pull sync via `termitide lastfm sync`
-  - Live `♪ LAST.FM` / `♪ SCROBBLED` indicator in the Player Window and management toggles in the Account screen
+  - Management toggles (`[s]`, `[v]`, `[y]`, `[u]`) right inside the Account screen
+- **Full CLI compatibility** modeled after [Nicolas1912i/TidalCLI](https://github.com/Nicolas1912i/TidalCLI).
 
 ---
 
-## Quick Start
+## Installation & Quick Start
+
+Download the latest pre-built binary for Linux (`x86_64`) or Windows (`x86_64`) from the [**GitHub Releases**](https://github.com/ThaylorLT/termitide/releases/latest) page.
 
 ### Linux
 ```sh
+tar -xzf termitide-v0.4.1-linux-x86_64.tar.gz
 chmod +x termitide
 ./termitide auth login      # OAuth2 device flow (opens your browser)
 ./termitide                 # Launch interactive Main Menu
 ./termitide player window   # Jump straight to the Player Window
 ```
 
-### Windows (Command Prompt / PowerShell / Windows Terminal)
+### Windows (PowerShell / Windows Terminal)
 ```powershell
+Expand-Archive termitide-v0.4.1-windows-x86_64.zip -DestinationPath .\termitide
+cd .\termitide
 .\termitide.exe auth login     # OAuth2 device flow (opens your browser)
 .\termitide.exe                # Launch interactive Main Menu
 .\termitide.exe player window  # Jump straight to the Player Window
@@ -89,7 +121,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Player Window | `+` / `-` | Volume up / down |
 | Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`, synced to Last.fm when enabled) |
 | Player Window | `a` | Add current track to a playlist |
-| Player Window | `↑` / `↓`, `c` | Scroll lyrics / re-enable auto-sync |
+| Player Window | `↑` / `↓`, `c`, `R` | Scroll lyrics / re-enable auto-sync / refresh lyrics |
 | Player Window | `s` | Stop playback |
 | Playlists | `Tab` / `←` / `→` | Switch between Playlists & Tracks panes |
 | Playlists | `c` / `e` / `Shift+D` | Create / Edit / Delete playlist |
@@ -103,9 +135,9 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ---
 
-## CLI Commands (same controls as TidalCLI)
+## CLI Commands
 
-```powershell
+```sh
 # Authentication (OAuth2 device flow)
 termitide auth login
 termitide auth status
@@ -168,6 +200,12 @@ termitide favorites tracks | albums | artists
 termitide favorites add --track 16023303
 termitide favorites remove --track 16023303
 
-# Control TIDAL Desktop App (Windows media keys)
+# Control TIDAL Desktop App (Linux MPRIS / Windows media keys)
 termitide app play-pause | next | prev
 ```
+
+---
+
+## License
+
+Licensed under the **MIT License** (see [Cargo.toml](Cargo.toml)).
