@@ -1,6 +1,6 @@
 <div align="center">
 
-# ◆ termitide
+# ◆ termitide 🌊
 
 **Self-contained Linux & Windows CLI + interactive Terminal UI for [TIDAL](https://tidal.com)**
 with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL Mixes & Radio**, and **reversible queue shuffle**.
