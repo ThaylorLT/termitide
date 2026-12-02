@@ -15,8 +15,8 @@ mod updater;
 
 use clap::Parser;
 use cli::{
-    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand, PathCommand,
-    PlayerCommand, PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
+    ArtistCommand, AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand,
+    PathCommand, PlayerCommand, PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
 };
 use error::CliError;
 use tui::app::Screen;
@@ -88,9 +88,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             AuthCommand::Logout => commands::auth::logout()?,
             AuthCommand::Status => commands::auth::status(json)?,
         },
-        Command::Search { query, kind, limit } => {
+        Command::Search {
+            query,
+            kind,
+            playlist_filter,
+            limit,
+        } => {
             let client = api::authenticated_client(&config)?;
-            commands::search::run(&client, &query, kind, limit, json).await?;
+            commands::search::run(&client, &query, kind, playlist_filter, limit, json).await?;
+        }
+        Command::Artist { command } => {
+            let client = api::authenticated_client(&config)?;
+            match command {
+                ArtistCommand::Show { target } => {
+                    commands::artist::show(&config, &client, &target, json).await?
+                }
+                ArtistCommand::Albums { target } => {
+                    commands::artist::albums(&config, &client, &target, json).await?
+                }
+                ArtistCommand::Eps { target } => {
+                    commands::artist::eps(&config, &client, &target, json).await?
+                }
+                ArtistCommand::Tracks { target } => {
+                    commands::artist::tracks(&config, &client, &target, json).await?
+                }
+            }
         }
         Command::Play(args) => {
             let client = api::authenticated_client(&config)?;

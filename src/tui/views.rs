@@ -1,5 +1,6 @@
+use crate::api;
 use crate::output::{artists_line, fmt_duration};
-use crate::tui::app::{App, DeviceLoginState};
+use crate::tui::app::{App, DeviceLoginState, SearchTab};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -15,7 +16,11 @@ const HEART_PINK: Color = Color::Rgb(255, 85, 130);
 pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([
+            Constraint::Length(3), // Search input
+            Constraint::Length(3), // Filter tabs (Tracks / Artists / Albums / Playlists: All / User / TIDAL)
+            Constraint::Min(6),    // Results
+        ])
         .split(area);
 
     let input_border = if app.search_input_focused {
@@ -26,9 +31,9 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
     let cursor = if app.search_input_focused { "▌" } else { "" };
     let input_block = Block::default()
         .title(if app.search_input_focused {
-            " 🔍 Search Tracks (Enter to search · Tab/↓ for results · Esc back) "
+            " 🔍 Search TIDAL (Enter to search · Tab/↓ for results · Ctrl+←/→ filter · Esc back) "
         } else {
-            " 🔍 Search Tracks (Press / or Tab to edit query) "
+            " 🔍 Search TIDAL (Press / or Tab to edit query · ←/→ or 1-6 to switch filter) "
         })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(input_border));
@@ -38,13 +43,43 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
         .block(input_block);
     f.render_widget(input, chunks[0]);
 
+    // Filter tabs row
+    let mut tab_spans = vec![Span::raw(" ")];
+    for (idx, tab) in SearchTab::ALL.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        }
+        let label = format!(" [{}] {} ", idx + 1, tab.label());
+        let style = if app.search_tab == *tab {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        tab_spans.push(Span::styled(label, style));
+    }
+    let filter_bar = Paragraph::new(Line::from(tab_spans)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    f.render_widget(filter_bar, chunks[1]);
+
+    let result_count = app.current_search_len();
     let res_title = if app.search_loading {
-        " Results (Searching…) ".to_string()
+        format!(" {} (Searching…) ", app.search_tab.label())
     } else {
-        format!(
-            " Results ({}) · [Enter] Play  [A] Queue  [a] +Playlist  [l] Like ",
-            app.search_results.len()
-        )
+        let hints = match app.search_tab {
+            SearchTab::Tracks => "[Enter] Play  [A] Queue  [a] +List  [l] Like  [g] Artist  [r] Radio",
+            SearchTab::Artists => "[Enter] Open Artist Profile  [r] Artist Radio",
+            SearchTab::Albums => "[Enter] Play Album  [A] Queue  [g] Artist Profile",
+            SearchTab::PlaylistsAll | SearchTab::PlaylistsUser | SearchTab::PlaylistsTidal => {
+                "[Enter] Play Playlist  [A] Queue Playlist"
+            }
+        };
+        format!(" {} ({result_count}) · {hints} ", app.search_tab.label())
     };
     let res_block = Block::default()
         .title(res_title)
@@ -55,49 +90,157 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
             Color::DarkGray
         }));
 
-    if app.search_results.is_empty() {
+    if result_count == 0 {
         let msg = if app.search_loading {
-            "Searching TIDAL catalog…"
+            format!("Searching TIDAL for {}…", app.search_tab.label())
         } else if !app.is_logged_in() {
-            "Sign in via Account & Login [6] to search TIDAL."
+            "Sign in via Account & Login [7] to search TIDAL.".to_string()
         } else {
-            "Type a song or artist above and press Enter."
+            format!(
+                "Type a query above and press Enter to search {}.",
+                app.search_tab.label()
+            )
         };
         let p = Paragraph::new(msg)
             .style(Style::default().fg(Color::DarkGray))
             .block(res_block);
-        f.render_widget(p, chunks[1]);
+        f.render_widget(p, chunks[2]);
         return;
     }
 
-    let items: Vec<ListItem> = app
-        .search_results
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let heart = if app.liked_ids.contains(&t.id) {
-                Span::styled("♥ ", Style::default().fg(HEART_PINK))
-            } else {
-                Span::raw("  ")
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
-                heart,
-                Span::styled(
-                    t.title.clone(),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
-                Span::styled(artists_line(&t.artists), Style::default().fg(Color::Gray)),
-                Span::styled(
-                    format!(" · {} [{}]", t.album.title, fmt_duration(t.duration)),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]))
-        })
-        .collect();
+    let items: Vec<ListItem> = match app.search_tab {
+        SearchTab::Tracks => app
+            .search_results
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let heart = if app.liked_ids.contains(&t.id) {
+                    Span::styled("♥ ", Style::default().fg(HEART_PINK))
+                } else {
+                    Span::raw("  ")
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
+                    heart,
+                    Span::styled(
+                        t.title.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" — ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(artists_line(&t.artists), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        format!(" · {} [{}]", t.album.title, fmt_duration(t.duration)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect(),
+        SearchTab::Artists => app
+            .search_artists
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let mut spans = vec![
+                    Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        a.name.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if !a.artist_roles.is_empty() {
+                    let roles: Vec<&str> = a
+                        .artist_roles
+                        .iter()
+                        .take(2)
+                        .map(|r| r.category.as_str())
+                        .collect();
+                    spans.push(Span::styled(
+                        format!("  ·  {}", roles.join(", ")),
+                        Style::default().fg(ACCENT),
+                    ));
+                }
+                if let Some(pop) = a.popularity {
+                    spans.push(Span::styled(
+                        format!("  [Popularity {pop}]"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect(),
+        SearchTab::Albums => app
+            .search_albums
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let year = a
+                    .release_date
+                    .as_deref()
+                    .and_then(|d| d.get(..4))
+                    .unwrap_or("----");
+                let badge = api::album_type_label(a.album_type);
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("[{badge}] "),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        a.title.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" — ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(artists_line(&a.artists), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        format!(" · {year} ({} tracks)", a.number_of_tracks),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect(),
+        SearchTab::PlaylistsAll | SearchTab::PlaylistsUser | SearchTab::PlaylistsTidal => app
+            .search_playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let is_user = api::is_user_playlist(p);
+                let (badge_text, badge_color) = if is_user {
+                    ("[USER] ", Color::Green)
+                } else {
+                    ("[TIDAL] ", ACCENT)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:>2}. ", i + 1), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        badge_text,
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        p.title.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  ({} tracks · {})",
+                            p.number_of_tracks,
+                            fmt_duration(p.duration)
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect(),
+    };
 
     let mut state = ListState::default();
     if !app.search_input_focused {
@@ -112,7 +255,7 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸ ");
-    f.render_stateful_widget(list, chunks[1], &mut state);
+    f.render_stateful_widget(list, chunks[2], &mut state);
 }
 
 pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {

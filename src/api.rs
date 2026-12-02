@@ -568,6 +568,221 @@ pub async fn fetch_artist_radio(
     bail!("no radio tracks found for artist {artist_id}")
 }
 
+// ============================================================================
+// Playlist Origin Filtering (User-created vs TIDAL-created)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistOrigin {
+    All,
+    User,
+    Tidal,
+}
+
+/// Returns `true` if a playlist was created by a TIDAL user rather than TIDAL editorial/curators.
+pub fn is_user_playlist(p: &tidalrs::Playlist) -> bool {
+    match p.playlist_type.as_deref() {
+        Some(t) if t.eq_ignore_ascii_case("USER") => true,
+        Some(_) => false,
+        None => p.creator.id.is_some_and(|id| id != 0),
+    }
+}
+
+/// Human-readable origin label (`"User"` or `"TIDAL"`) for a playlist.
+pub fn playlist_origin_label(p: &tidalrs::Playlist) -> &'static str {
+    if is_user_playlist(p) {
+        "User"
+    } else {
+        "TIDAL"
+    }
+}
+
+/// Filter playlists by creator origin (`All`, `User`, or `Tidal`).
+pub fn filter_playlists_by_origin(
+    playlists: Vec<tidalrs::Playlist>,
+    origin: PlaylistOrigin,
+) -> Vec<tidalrs::Playlist> {
+    match origin {
+        PlaylistOrigin::All => playlists,
+        PlaylistOrigin::User => playlists.into_iter().filter(is_user_playlist).collect(),
+        PlaylistOrigin::Tidal => playlists
+            .into_iter()
+            .filter(|p| !is_user_playlist(p))
+            .collect(),
+    }
+}
+
+// ============================================================================
+// Artist Profiles (Albums, EPs & Singles, Top Tracks, Bio)
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ArtistProfile {
+    pub artist: tidalrs::Artist,
+    pub bio: Option<String>,
+    pub albums: Vec<tidalrs::Album>,
+    pub eps_and_singles: Vec<tidalrs::Album>,
+    pub top_tracks: Vec<tidalrs::Track>,
+}
+
+/// Short display label for a TIDAL `AlbumType`.
+pub fn album_type_label(album_type: tidalrs::AlbumType) -> &'static str {
+    match album_type {
+        tidalrs::AlbumType::ALBUM => "ALBUM",
+        tidalrs::AlbumType::Lp => "LP",
+        tidalrs::AlbumType::Ep => "EP",
+        tidalrs::AlbumType::Single => "SINGLE",
+        tidalrs::AlbumType::EpsAndSingles => "EP",
+        tidalrs::AlbumType::Compilations => "COMPILATION",
+    }
+}
+
+/// Strip TIDAL `[wimpLink ...]` / `[/wimpLink]` markup tags and `<br/>` tags from artist bios.
+pub fn strip_tidal_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            let mut tag = String::new();
+            let mut closed = false;
+            for tc in chars.by_ref() {
+                if tc == ']' {
+                    closed = true;
+                    break;
+                }
+                tag.push(tc);
+            }
+            if closed {
+                let lower = tag.to_ascii_lowercase();
+                if lower.starts_with("wimplink") || lower.starts_with("/wimplink") {
+                    continue;
+                }
+                out.push('[');
+                out.push_str(&tag);
+                out.push(']');
+            } else {
+                out.push('[');
+                out.push_str(&tag);
+            }
+        } else if c == '<' {
+            let mut tag = String::new();
+            let mut closed = false;
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    closed = true;
+                    break;
+                }
+                tag.push(tc);
+            }
+            if closed {
+                let lower = tag.trim().to_ascii_lowercase();
+                if lower == "br" || lower == "br/" || lower == "br /" {
+                    out.push(' ');
+                }
+            } else {
+                out.push('<');
+                out.push_str(&tag);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Separate raw album and EP/single lists into deduplicated, newest-first `(albums, eps_and_singles)`.
+pub fn classify_and_sort_releases(
+    raw_albums: Vec<tidalrs::Album>,
+    raw_eps: Vec<tidalrs::Album>,
+) -> (Vec<tidalrs::Album>, Vec<tidalrs::Album>) {
+    let mut albums = Vec::new();
+    let mut eps = Vec::new();
+    let mut seen_albums = HashSet::new();
+    let mut seen_eps = HashSet::new();
+
+    for a in raw_albums {
+        match a.album_type {
+            tidalrs::AlbumType::Ep
+            | tidalrs::AlbumType::Single
+            | tidalrs::AlbumType::EpsAndSingles => {
+                if seen_eps.insert(a.id) {
+                    eps.push(a);
+                }
+            }
+            _ => {
+                if seen_albums.insert(a.id) {
+                    albums.push(a);
+                }
+            }
+        }
+    }
+
+    for ep in raw_eps {
+        if seen_eps.insert(ep.id) {
+            eps.push(ep);
+        }
+    }
+
+    let cmp_newest_first = |a: &tidalrs::Album, b: &tidalrs::Album| {
+        let da = a.release_date.as_deref().unwrap_or("");
+        let db = b.release_date.as_deref().unwrap_or("");
+        db.cmp(da).then_with(|| a.title.cmp(&b.title))
+    };
+    albums.sort_by(cmp_newest_first);
+    eps.sort_by(cmp_newest_first);
+
+    (albums, eps)
+}
+
+/// Fetch an artist's full profile: metadata, bio, studio albums, EPs & singles, and top tracks.
+pub async fn fetch_artist_profile(
+    config: &Config,
+    client: &TidalClient,
+    artist_id: u64,
+) -> Result<ArtistProfile> {
+    let artist = client
+        .artist(artist_id)
+        .await
+        .with_context(|| format!("fetching artist {artist_id}"))?;
+
+    let top_tracks_path = format!("/artists/{artist_id}/toptracks?limit=15&offset=0");
+    let bio_path = format!("/artists/{artist_id}/bio");
+    let (albums_res, eps_res, top_tracks_res, bio_res) = tokio::join!(
+        client.artist_albums(artist_id, None, Some(0), Some(100)),
+        client.artist_albums(
+            artist_id,
+            Some(tidalrs::AlbumType::EpsAndSingles),
+            Some(0),
+            Some(100),
+        ),
+        tidal_get_json_with_refresh(config, client, &top_tracks_path),
+        tidal_get_json_with_refresh(config, client, &bio_path),
+    );
+
+    let raw_albums = albums_res.map(|l| l.items).unwrap_or_default();
+    let raw_eps = eps_res.map(|l| l.items).unwrap_or_default();
+    let (albums, eps_and_singles) = classify_and_sort_releases(raw_albums, raw_eps);
+
+    let top_tracks = top_tracks_res
+        .map(|json| parse_tracks_from_json(&json))
+        .unwrap_or_default();
+
+    let bio = bio_res.ok().and_then(|json| {
+        json.get("text")
+            .and_then(|v| v.as_str())
+            .map(strip_tidal_markup)
+            .filter(|s| !s.is_empty())
+    });
+
+    Ok(ArtistProfile {
+        artist,
+        bio,
+        albums,
+        eps_and_singles,
+        top_tracks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +869,52 @@ mod tests {
         assert_eq!(radio_tracks.len(), 2);
         assert_eq!(radio_tracks[0].id, 201);
         assert_eq!(radio_tracks[1].title, "Alberto Balsalm");
+    }
+
+    #[test]
+    fn filters_user_and_tidal_playlists() {
+        let mut user_pl = tidalrs::Playlist::default();
+        user_pl.uuid = "u1".into();
+        user_pl.title = "My Chill Mix".into();
+        user_pl.playlist_type = Some("USER".into());
+        user_pl.creator.id = Some(12345);
+
+        let mut editorial_pl = tidalrs::Playlist::default();
+        editorial_pl.uuid = "e1".into();
+        editorial_pl.title = "TIDAL Chill".into();
+        editorial_pl.playlist_type = Some("EDITORIAL".into());
+        editorial_pl.creator.id = Some(0);
+
+        let mut inferred_user_pl = tidalrs::Playlist::default();
+        inferred_user_pl.uuid = "u2".into();
+        inferred_user_pl.title = "Community Picks".into();
+        inferred_user_pl.playlist_type = None;
+        inferred_user_pl.creator.id = Some(999);
+
+        let all = vec![user_pl, editorial_pl, inferred_user_pl];
+        assert_eq!(playlist_origin_label(&all[0]), "User");
+        assert_eq!(playlist_origin_label(&all[1]), "TIDAL");
+        assert_eq!(playlist_origin_label(&all[2]), "User");
+
+        let user_only = filter_playlists_by_origin(all.clone(), PlaylistOrigin::User);
+        assert_eq!(user_only.len(), 2);
+        assert_eq!(user_only[0].uuid, "u1");
+        assert_eq!(user_only[1].uuid, "u2");
+
+        let tidal_only = filter_playlists_by_origin(all.clone(), PlaylistOrigin::Tidal);
+        assert_eq!(tidal_only.len(), 1);
+        assert_eq!(tidal_only[0].uuid, "e1");
+
+        let unchanged = filter_playlists_by_origin(all, PlaylistOrigin::All);
+        assert_eq!(unchanged.len(), 3);
+    }
+
+    #[test]
+    fn strips_tidal_bio_markup_cleanly() {
+        let raw = "Electronic pioneer [wimpLink artistId=\"123\"]Aphex Twin[/wimpLink] released<br/>classic works.";
+        assert_eq!(
+            strip_tidal_markup(raw),
+            "Electronic pioneer Aphex Twin released classic works."
+        );
     }
 }

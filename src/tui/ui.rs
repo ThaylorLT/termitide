@@ -1,6 +1,6 @@
 use crate::output::{artists_line, fmt_duration};
 use crate::tui::app::{App, Modal, Screen, MAIN_MENU_ITEMS};
-use crate::tui::{mix_view, player_view, playlist_view, views};
+use crate::tui::{artist_view, mix_view, player_view, playlist_view, views};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -38,6 +38,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Screen::Playlists => playlist_view::render(f, app, chunks[1]),
         Screen::Mixes => mix_view::render(f, app, chunks[1]),
         Screen::Search => views::render_search(f, app, chunks[1]),
+        Screen::ArtistProfile => artist_view::render(f, app, chunks[1]),
         Screen::LikedSongs => views::render_liked_songs(f, app, chunks[1]),
         Screen::Queue => views::render_queue(f, app, chunks[1]),
         Screen::Account => views::render_account(f, app, chunks[1]),
@@ -62,6 +63,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         Screen::Playlists => "Main Menu › Playlists",
         Screen::Mixes => "Main Menu › Mixes & Radio",
         Screen::Search => "Main Menu › Search",
+        Screen::ArtistProfile => "Main Menu › Artist Profile",
         Screen::LikedSongs => "Main Menu › Liked Songs",
         Screen::Queue => "Main Menu › Queue",
         Screen::Account => "Main Menu › Account & Login",
@@ -786,6 +788,119 @@ mod tests {
         let modal_screen = render_to_string(&app, 110, 32);
         assert!(modal_screen.contains("Create New Playlist"));
         assert!(modal_screen.contains("Late Night"));
+    }
+
+    #[tokio::test]
+    async fn search_screen_renders_user_and_tidal_playlist_filters() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Search,
+            tx,
+        );
+        app.search_tab = crate::tui::app::SearchTab::PlaylistsUser;
+        app.search_input_focused = false;
+        let mut user_pl = tidalrs::Playlist::default();
+        user_pl.uuid = "u1".into();
+        user_pl.title = "Late Night Coding".into();
+        user_pl.playlist_type = Some("USER".into());
+        user_pl.number_of_tracks = 18;
+        user_pl.duration = 3600;
+        app.search_playlists = vec![user_pl];
+
+        let screen = render_to_string(&app, 130, 32);
+        assert!(screen.contains("User Playlists"));
+        assert!(screen.contains("TIDAL Playlists"));
+        assert!(screen.contains("[USER]"));
+        assert!(screen.contains("Late Night Coding"));
+    }
+
+    #[tokio::test]
+    async fn artist_profile_screen_renders_albums_and_eps() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::ArtistProfile,
+            tx,
+        );
+        let mut artist = tidalrs::Artist::default();
+        artist.id = 10;
+        artist.name = "Aphex Twin".into();
+        artist.popularity = Some(82);
+
+        let album: tidalrs::Album = serde_json::from_value(serde_json::json!({
+            "id": 100,
+            "artists": [{"id": 10, "name": "Aphex Twin"}],
+            "audioQuality": "LOSSLESS",
+            "duration": 4440,
+            "explicit": false,
+            "title": "Selected Ambient Works 85-92",
+            "popularity": 75,
+            "releaseDate": "1992-11-09",
+            "numberOfTracks": 13,
+            "numberOfVideos": 0,
+            "numberOfVolumes": 1,
+            "url": "https://tidal.com/album/100",
+            "type": "ALBUM",
+            "adSupportedStreamReady": true,
+            "allowStreaming": true,
+            "djReady": true,
+            "payToStream": false,
+            "premiumStreamingOnly": false,
+            "stemReady": false,
+            "streamReady": true,
+            "audioModes": ["STEREO"]
+        }))
+        .unwrap();
+
+        let ep: tidalrs::Album = serde_json::from_value(serde_json::json!({
+            "id": 200,
+            "artists": [{"id": 10, "name": "Aphex Twin"}],
+            "audioQuality": "LOSSLESS",
+            "duration": 980,
+            "explicit": false,
+            "title": "Windowlicker",
+            "popularity": 70,
+            "releaseDate": "1999-03-22",
+            "numberOfTracks": 3,
+            "numberOfVideos": 0,
+            "numberOfVolumes": 1,
+            "url": "https://tidal.com/album/200",
+            "type": "EP",
+            "adSupportedStreamReady": true,
+            "allowStreaming": true,
+            "djReady": true,
+            "payToStream": false,
+            "premiumStreamingOnly": false,
+            "stemReady": false,
+            "streamReady": true,
+            "audioModes": ["STEREO"]
+        }))
+        .unwrap();
+
+        app.artist_profile = Some(crate::api::ArtistProfile {
+            artist,
+            bio: Some("Influential electronic musician.".into()),
+            albums: vec![album],
+            eps_and_singles: vec![ep],
+            top_tracks: vec![],
+        });
+
+        let albums_screen = render_to_string(&app, 120, 32);
+        assert!(albums_screen.contains("Aphex Twin"));
+        assert!(albums_screen.contains("[1] Albums (1)"));
+        assert!(albums_screen.contains("[2] EPs & Singles (1)"));
+        assert!(albums_screen.contains("Selected Ambient Works 85-92"));
+
+        // Switch to EPs tab and verify EP renders
+        app.artist_tab = crate::tui::app::ArtistTab::Eps;
+        let eps_screen = render_to_string(&app, 120, 32);
+        assert!(eps_screen.contains("Windowlicker"));
+        assert!(eps_screen.contains("[EP]"));
     }
 }
 

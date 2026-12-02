@@ -64,9 +64,9 @@ Download the latest pre-built binary for Linux (`x86_64`) or Windows (`x86_64`) 
 
 ### Linux
 ```sh
-tar -xzf termitide-v0.5.0-linux-x86_64.tar.gz
+tar -xzf termitide-v0.5.1-linux-x86_64.tar.gz
 chmod +x termitide
-./termitide path add        # Optional: add to PATH so you can run `termitide` anywhere
+./termitide path add        # Optional: installs binary to ~/.local/bin/termitide & adds ~/.local/bin to PATH
 ./termitide auth login      # OAuth2 device flow (opens your browser)
 ./termitide                 # Launch interactive Main Menu
 ./termitide player window   # Jump straight to the Player Window
@@ -74,9 +74,9 @@ chmod +x termitide
 
 ### Windows (PowerShell / Windows Terminal)
 ```powershell
-Expand-Archive termitide-v0.5.0-windows-x86_64.zip -DestinationPath .\termitide
+Expand-Archive termitide-v0.5.1-windows-x86_64.zip -DestinationPath .\termitide
 cd .\termitide
-.\termitide.exe path add       # Optional: add to User PATH to run `termitide` from any folder
+.\termitide.exe path add       # Optional: installs to %LOCALAPPDATA%\Programs\termitide\termitide.exe & adds it to User PATH (run `termitide` without `.exe` from any folder)
 .\termitide.exe auth login     # OAuth2 device flow (opens your browser)
 .\termitide.exe                # Launch interactive Main Menu
 .\termitide.exe player window  # Jump straight to the Player Window
@@ -132,10 +132,14 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Mixes & Radio | `Tab` / `←` / `→` | Switch between Mixes & Tracks panes |
 | Mixes & Radio | `Enter` / `P` / `z` | Play mix / Play from track / Play shuffled |
 | Mixes & Radio | `r` / `a` / `l` / `R` | Start Track Radio / Queue / Toggle Like / Refresh mixes |
+| Search | `←`/`→` or `1`–`6` | Filter by **Tracks**, **Artists**, **Albums**, **Playlists: All**, **User Playlists**, or **TIDAL Playlists** |
+| Search | `Enter` / `g` / `A` / `r` | Play (or open **Artist Profile**) / Go to Artist Profile / Queue / Radio |
+| Artist Profile | `1` / `2` / `3` | Switch between **Albums**, **EPs & Singles**, and **Top Tracks** |
+| Artist Profile | `Tab` / `←` / `→`, `P`, `z`, `R` | Switch Releases/Tracks panes / Play release / Shuffle / Artist Radio |
 | Liked Songs | `PgUp` / `PgDn` / `g` / `G` | Fast page / jump to top or bottom of all liked songs |
 | Queue | `Enter` / `z` / `r` | Jump to track / Toggle Shuffle / Start Track Radio |
 | Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
-| Account | `p` / `U` | Add or remove from system PATH / Check & install latest update |
+| Account | `p` / `U` | Install or remove from system PATH / Check & install latest update |
 
 ---
 
@@ -143,9 +147,9 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ```sh
 # System PATH & Self-Update
-termitide path add           # Add termitide's folder to your user PATH (Linux & Windows)
-termitide path status        # Check whether termitide is in PATH
-termitide path remove        # Remove termitide's folder from PATH
+termitide path add           # Install binary as `termitide` into ~/.local/bin (Linux) or %LOCALAPPDATA%\Programs\termitide\termitide.exe (Windows) & add to PATH
+termitide path status        # Check whether termitide is installed and active in PATH
+termitide path remove        # Remove installed binary and PATH entry
 termitide update --check     # Check if a newer GitHub Release is available
 termitide update             # Download, verify SHA-256, and update in place
 
@@ -175,9 +179,17 @@ termitide radio track                        # Track Radio from currently playin
 termitide radio track "aphex twin xtal"      # Track Radio by search query or track ID
 termitide radio artist "boards of canada"    # Artist Radio by artist name or artist ID
 
-# Search
+# Search (with User & TIDAL playlist filtering)
 termitide search "aphex twin"
 termitide search "xtal" --type track --json
+termitide search "chill" --type playlist --playlist-filter user
+termitide search "chill" --type playlist --playlist-filter tidal
+
+# Artist Profiles (Albums, EPs & Singles, Top Tracks)
+termitide artist show "aphex twin"
+termitide artist albums "aphex twin"
+termitide artist eps "aphex twin"
+termitide artist tracks "aphex twin"
 
 # Built-in Background Playback (no mpv required)
 termitide play "windowlicker"

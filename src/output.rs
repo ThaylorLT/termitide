@@ -42,12 +42,13 @@ pub fn print_tracks(tracks: &[Track]) {
 }
 
 pub fn print_albums(albums: &[Album]) {
-    let mut table = new_table(vec!["ID", "Title", "Artist", "Tracks", "Released"]);
+    let mut table = new_table(vec!["ID", "Title", "Artist", "Type", "Tracks", "Released"]);
     for a in albums {
         table.add_row(vec![
             a.id.to_string(),
             a.title.clone(),
             artists_line(&a.artists),
+            crate::api::album_type_label(a.album_type).to_string(),
             a.number_of_tracks.to_string(),
             a.release_date.clone().unwrap_or_default(),
         ]);
@@ -64,11 +65,12 @@ pub fn print_artists(artists: &[Artist]) {
 }
 
 pub fn print_playlists(playlists: &[Playlist]) {
-    let mut table = new_table(vec!["UUID", "Title", "Tracks", "Dur", "Updated"]);
+    let mut table = new_table(vec!["UUID", "Title", "Creator", "Tracks", "Dur", "Updated"]);
     for p in playlists {
         table.add_row(vec![
             p.uuid.clone(),
             p.title.clone(),
+            crate::api::playlist_origin_label(p).to_string(),
             p.number_of_tracks.to_string(),
             fmt_duration(p.duration),
             p.last_updated.clone(),

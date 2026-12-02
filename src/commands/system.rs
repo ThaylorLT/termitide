@@ -17,13 +17,26 @@ pub fn path_status(json: bool) -> Result<()> {
     let status = install::status()?;
     if json {
         return output::print_json(&serde_json::json!({
-            "exe_dir": status.exe_dir.display().to_string(),
+            "current_exe": status.current_exe.display().to_string(),
+            "install_dir": status.install_dir.display().to_string(),
+            "installed_exe": status.installed_exe.display().to_string(),
+            "exe_installed": status.exe_installed,
             "in_current_path": status.in_current_path,
             "configured_targets": status.configured_targets,
         }));
     }
 
-    println!("Executable folder: {}", status.exe_dir.display());
+    println!("Running binary:    {}", status.current_exe.display());
+    println!("Install folder:    {}", status.install_dir.display());
+    println!(
+        "Installed binary:  {} ({})",
+        status.installed_exe.display(),
+        if status.exe_installed {
+            "installed"
+        } else {
+            "not installed — run `termitide path add`"
+        }
+    );
     println!(
         "Active in PATH:    {}",
         if status.in_current_path { "yes" } else { "no" }

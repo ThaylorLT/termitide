@@ -14,7 +14,7 @@ use crate::player::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use tidalrs::{AudioQuality, Playlist, ResourceType, SearchQuery, Track};
+use tidalrs::{Album, Artist, AudioQuality, Playlist, ResourceType, SearchQuery, Track};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +24,73 @@ pub enum Screen {
     Playlists,
     Mixes,
     Search,
+    ArtistProfile,
     LikedSongs,
     Queue,
     Account,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTab {
+    Tracks,
+    Artists,
+    Albums,
+    PlaylistsAll,
+    PlaylistsUser,
+    PlaylistsTidal,
+}
+
+impl SearchTab {
+    pub const ALL: [SearchTab; 6] = [
+        SearchTab::Tracks,
+        SearchTab::Artists,
+        SearchTab::Albums,
+        SearchTab::PlaylistsAll,
+        SearchTab::PlaylistsUser,
+        SearchTab::PlaylistsTidal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchTab::Tracks => "Tracks",
+            SearchTab::Artists => "Artists",
+            SearchTab::Albums => "Albums",
+            SearchTab::PlaylistsAll => "Playlists: All",
+            SearchTab::PlaylistsUser => "User Playlists",
+            SearchTab::PlaylistsTidal => "TIDAL Playlists",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistTab {
+    Albums,
+    Eps,
+    TopTracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistPane {
+    Releases,
+    Tracks,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TuiSearchResults {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<Artist>,
+    pub albums: Vec<Album>,
+    pub playlists: Vec<Playlist>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +177,18 @@ pub enum BgEvent {
         mix_id: String,
         result: Result<Vec<Track>, String>,
     },
-    SearchCompleted(Result<Vec<Track>, String>),
+    SearchCompleted {
+        tab: SearchTab,
+        result: Result<TuiSearchResults, String>,
+    },
+    ArtistProfileLoaded {
+        artist_id: u64,
+        result: Result<api::ArtistProfile, String>,
+    },
+    ArtistAlbumTracksLoaded {
+        album_id: u64,
+        result: Result<Vec<Track>, String>,
+    },
     AddTrackSearchCompleted(Result<Vec<Track>, String>),
     LikeToggled {
         track_id: u64,
@@ -156,7 +231,7 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Search TIDAL",
-        "Search tracks across TIDAL, play immediately, queue or start Track Radio",
+        "Search tracks, artists (with profiles), albums & User/TIDAL playlists",
         Screen::Search,
     ),
     (
@@ -232,9 +307,28 @@ pub struct App {
     // Search state
     pub search_query: String,
     pub search_input_focused: bool,
+    pub search_tab: SearchTab,
     pub search_results: Vec<Track>,
+    pub search_artists: Vec<Artist>,
+    pub search_albums: Vec<Album>,
+    pub search_playlists: Vec<Playlist>,
     pub search_loading: bool,
     pub search_selected: usize,
+
+    // Artist Profile state
+    pub artist_return_screen: Screen,
+    pub artist_profile: Option<api::ArtistProfile>,
+    pub artist_loading_id: Option<u64>,
+    pub artist_loading: bool,
+    pub artist_tab: ArtistTab,
+    pub artist_pane: ArtistPane,
+    pub artist_album_selected: usize,
+    pub artist_ep_selected: usize,
+    pub artist_top_track_selected: usize,
+    pub artist_loaded_album_id: Option<u64>,
+    pub artist_album_tracks: Vec<Track>,
+    pub artist_album_tracks_loading: bool,
+    pub artist_album_track_selected: usize,
 
     // Toast / busy indicator
     pub status_msg: Option<(String, bool, Instant)>,
@@ -265,7 +359,7 @@ impl App {
                 Screen::Player => 0,
                 Screen::Playlists => 1,
                 Screen::Mixes => 2,
-                Screen::Search => 3,
+                Screen::Search | Screen::ArtistProfile => 3,
                 Screen::LikedSongs => 4,
                 Screen::Queue => 5,
                 Screen::Account => 6,
@@ -306,9 +400,26 @@ impl App {
             mix_track_selected: 0,
             search_query: String::new(),
             search_input_focused: true,
+            search_tab: SearchTab::Tracks,
             search_results: Vec::new(),
+            search_artists: Vec::new(),
+            search_albums: Vec::new(),
+            search_playlists: Vec::new(),
             search_loading: false,
             search_selected: 0,
+            artist_return_screen: Screen::Search,
+            artist_profile: None,
+            artist_loading_id: None,
+            artist_loading: false,
+            artist_tab: ArtistTab::Albums,
+            artist_pane: ArtistPane::Releases,
+            artist_album_selected: 0,
+            artist_ep_selected: 0,
+            artist_top_track_selected: 0,
+            artist_loaded_album_id: None,
+            artist_album_tracks: Vec::new(),
+            artist_album_tracks_loading: false,
+            artist_album_track_selected: 0,
             status_msg: None,
             tick_count: 0,
         };
@@ -328,6 +439,41 @@ impl App {
 
     pub fn selected_mix(&self) -> Option<&api::TidalMix> {
         self.mixes.get(self.mix_selected)
+    }
+
+    pub fn current_search_len(&self) -> usize {
+        match self.search_tab {
+            SearchTab::Tracks => self.search_results.len(),
+            SearchTab::Artists => self.search_artists.len(),
+            SearchTab::Albums => self.search_albums.len(),
+            SearchTab::PlaylistsAll | SearchTab::PlaylistsUser | SearchTab::PlaylistsTidal => {
+                self.search_playlists.len()
+            }
+        }
+    }
+
+    pub fn current_artist_releases(&self) -> &[Album] {
+        let Some(profile) = &self.artist_profile else {
+            return &[];
+        };
+        match self.artist_tab {
+            ArtistTab::Albums => &profile.albums,
+            ArtistTab::Eps => &profile.eps_and_singles,
+            ArtistTab::TopTracks => &[],
+        }
+    }
+
+    pub fn current_artist_release_index(&self) -> usize {
+        match self.artist_tab {
+            ArtistTab::Albums => self.artist_album_selected,
+            ArtistTab::Eps => self.artist_ep_selected,
+            ArtistTab::TopTracks => 0,
+        }
+    }
+
+    pub fn selected_artist_release(&self) -> Option<&Album> {
+        self.current_artist_releases()
+            .get(self.current_artist_release_index())
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -484,20 +630,85 @@ impl App {
                     }
                 }
             }
-            BgEvent::SearchCompleted(res) => {
+            BgEvent::SearchCompleted { tab, result } => {
+                if tab != self.search_tab {
+                    return;
+                }
                 self.search_loading = false;
-                match res {
-                    Ok(tracks) => {
-                        let count = tracks.len();
-                        self.search_results = tracks;
+                match result {
+                    Ok(payload) => {
+                        let count = match tab {
+                            SearchTab::Tracks => {
+                                self.search_results = payload.tracks;
+                                self.search_results.len()
+                            }
+                            SearchTab::Artists => {
+                                self.search_artists = payload.artists;
+                                self.search_artists.len()
+                            }
+                            SearchTab::Albums => {
+                                self.search_albums = payload.albums;
+                                self.search_albums.len()
+                            }
+                            SearchTab::PlaylistsAll
+                            | SearchTab::PlaylistsUser
+                            | SearchTab::PlaylistsTidal => {
+                                self.search_playlists = payload.playlists;
+                                self.search_playlists.len()
+                            }
+                        };
                         self.search_selected = 0;
                         if count > 0 {
                             self.search_input_focused = false;
                         } else {
-                            self.set_info("No matching tracks found.");
+                            self.set_info(format!("No matching {} found.", tab.label()));
                         }
                     }
                     Err(e) => self.set_error(format!("Search failed: {e}")),
+                }
+            }
+            BgEvent::ArtistProfileLoaded { artist_id, result } => {
+                if self.artist_loading_id != Some(artist_id) {
+                    return;
+                }
+                self.artist_loading = false;
+                match result {
+                    Ok(profile) => {
+                        // Default to EPs tab if artist has no studio albums but has EPs/singles
+                        if profile.albums.is_empty() && !profile.eps_and_singles.is_empty() {
+                            self.artist_tab = ArtistTab::Eps;
+                        } else if profile.albums.is_empty() && profile.eps_and_singles.is_empty() {
+                            self.artist_tab = ArtistTab::TopTracks;
+                        } else {
+                            self.artist_tab = ArtistTab::Albums;
+                        }
+                        self.artist_pane = ArtistPane::Releases;
+                        self.artist_album_selected = 0;
+                        self.artist_ep_selected = 0;
+                        self.artist_top_track_selected = 0;
+                        self.artist_loaded_album_id = None;
+                        self.artist_album_tracks.clear();
+                        self.artist_profile = Some(profile);
+                        self.load_selected_artist_release_tracks();
+                    }
+                    Err(e) => {
+                        self.set_error(format!("Failed to load artist profile: {e}"));
+                    }
+                }
+            }
+            BgEvent::ArtistAlbumTracksLoaded { album_id, result } => {
+                if self.artist_loaded_album_id == Some(album_id) {
+                    self.artist_album_tracks_loading = false;
+                    match result {
+                        Ok(tracks) => {
+                            self.artist_album_tracks = tracks;
+                            if self.artist_album_track_selected >= self.artist_album_tracks.len() {
+                                self.artist_album_track_selected =
+                                    self.artist_album_tracks.len().saturating_sub(1);
+                            }
+                        }
+                        Err(e) => self.set_error(format!("Failed to load album tracks: {e}")),
+                    }
                 }
             }
             BgEvent::AddTrackSearchCompleted(res) => {
@@ -711,6 +922,7 @@ impl App {
             Screen::Playlists => self.handle_playlists_key(key),
             Screen::Mixes => self.handle_mixes_key(key),
             Screen::Search => self.handle_search_results_key(key),
+            Screen::ArtistProfile => self.handle_artist_profile_key(key),
             Screen::LikedSongs => self.handle_liked_key(key),
             Screen::Queue => self.handle_queue_key(key),
             Screen::Account => self.handle_account_key(key),
@@ -745,10 +957,11 @@ impl App {
                 }
             }
             Screen::Search => {
-                if self.search_results.is_empty() {
+                if self.current_search_len() == 0 {
                     self.search_input_focused = true;
                 }
             }
+            Screen::ArtistProfile => {}
             Screen::Queue => {
                 if let Some(idx) = self.player.queue_index {
                     self.queue_selected = idx;
@@ -758,11 +971,36 @@ impl App {
                 self.lastfm = lastfm::load_session().ok().flatten();
                 self.lastfm_pending = lastfm::pending_count();
                 self.path_configured = install::status()
-                    .map(|s| s.in_current_path || !s.configured_targets.is_empty())
+                    .map(|s| s.exe_installed && (s.in_current_path || !s.configured_targets.is_empty()))
                     .unwrap_or(false);
             }
             Screen::MainMenu => {}
         }
+    }
+
+    pub fn open_artist_profile(&mut self, artist_id: u64, artist_name_hint: Option<String>) {
+        if !self.require_login_toast() {
+            return;
+        }
+        if self.screen != Screen::ArtistProfile {
+            self.artist_return_screen = self.screen;
+        }
+        self.screen = Screen::ArtistProfile;
+        self.artist_loading_id = Some(artist_id);
+        self.artist_loading = true;
+        self.artist_profile = None;
+        self.artist_album_selected = 0;
+        self.artist_ep_selected = 0;
+        self.artist_top_track_selected = 0;
+        self.artist_loaded_album_id = None;
+        self.artist_album_tracks.clear();
+        self.artist_album_track_selected = 0;
+        self.artist_pane = ArtistPane::Releases;
+        self.artist_tab = ArtistTab::Albums;
+        if let Some(name) = artist_name_hint {
+            self.set_info(format!("Loading artist profile: {name}…"));
+        }
+        self.spawn_load_artist_profile(artist_id);
     }
 
     fn handle_main_menu_key(&mut self, key: KeyEvent) {
@@ -1034,10 +1272,22 @@ impl App {
         }
     }
 
+    fn switch_search_tab(&mut self, tab: SearchTab) {
+        if self.search_tab == tab {
+            return;
+        }
+        self.search_tab = tab;
+        self.search_selected = 0;
+        let q = self.search_query.trim().to_string();
+        if !q.is_empty() && self.is_logged_in() {
+            self.spawn_search(q, tab);
+        }
+    }
+
     fn handle_search_input_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                if self.search_results.is_empty() {
+                if self.current_search_len() == 0 {
                     self.screen = Screen::MainMenu;
                 } else {
                     self.search_input_focused = false;
@@ -1046,13 +1296,25 @@ impl App {
             KeyCode::Enter => {
                 let q = self.search_query.trim().to_string();
                 if !q.is_empty() && self.require_login_toast() {
-                    self.spawn_search_tracks(q);
+                    let tab = self.search_tab;
+                    self.spawn_search(q, tab);
                 }
             }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.switch_search_tab(self.search_tab.prev());
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.switch_search_tab(self.search_tab.next());
+            }
             KeyCode::Tab | KeyCode::Down => {
-                if !self.search_results.is_empty() {
+                if self.current_search_len() > 0 {
                     self.search_input_focused = false;
+                } else {
+                    self.switch_search_tab(self.search_tab.next());
                 }
+            }
+            KeyCode::BackTab => {
+                self.switch_search_tab(self.search_tab.prev());
             }
             KeyCode::Backspace => {
                 self.search_query.pop();
@@ -1065,9 +1327,22 @@ impl App {
     }
 
     fn handle_search_results_key(&mut self, key: KeyEvent) {
+        let len = self.current_search_len();
         match key.code {
             KeyCode::Esc => self.screen = Screen::MainMenu,
             KeyCode::Char('/') | KeyCode::Tab => self.search_input_focused = true,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
+                self.switch_search_tab(self.search_tab.prev());
+            }
+            KeyCode::Right | KeyCode::Char(']') => {
+                self.switch_search_tab(self.search_tab.next());
+            }
+            KeyCode::Char('1') => self.switch_search_tab(SearchTab::Tracks),
+            KeyCode::Char('2') => self.switch_search_tab(SearchTab::Artists),
+            KeyCode::Char('3') => self.switch_search_tab(SearchTab::Albums),
+            KeyCode::Char('4') => self.switch_search_tab(SearchTab::PlaylistsAll),
+            KeyCode::Char('5') => self.switch_search_tab(SearchTab::PlaylistsUser),
+            KeyCode::Char('6') => self.switch_search_tab(SearchTab::PlaylistsTidal),
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.search_selected == 0 {
                     self.search_input_focused = true;
@@ -1076,37 +1351,400 @@ impl App {
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.search_selected + 1 < self.search_results.len() {
+                if self.search_selected + 1 < len {
                     self.search_selected += 1;
                 }
             }
-            KeyCode::Enter => {
-                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
-                    self.spawn_play_tracks(vec![track], 0, true);
+            KeyCode::Enter => match self.search_tab {
+                SearchTab::Tracks => {
+                    if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                        self.spawn_play_tracks(vec![track], 0, true);
+                    }
                 }
-            }
-            KeyCode::Char('A') => {
-                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
-                    self.spawn_append_tracks(vec![track]);
+                SearchTab::Artists => {
+                    if let Some(artist) = self.search_artists.get(self.search_selected).cloned() {
+                        self.open_artist_profile(artist.id, Some(artist.name));
+                    }
                 }
-            }
+                SearchTab::Albums => {
+                    if let Some(album) = self.search_albums.get(self.search_selected).cloned() {
+                        self.spawn_play_album_id(album.id, album.title, false);
+                    }
+                }
+                SearchTab::PlaylistsAll
+                | SearchTab::PlaylistsUser
+                | SearchTab::PlaylistsTidal => {
+                    if let Some(pl) = self.search_playlists.get(self.search_selected).cloned() {
+                        self.spawn_play_playlist_uuid(pl.uuid);
+                    }
+                }
+            },
+            KeyCode::Char('A') => match self.search_tab {
+                SearchTab::Tracks => {
+                    if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                        self.spawn_append_tracks(vec![track]);
+                    }
+                }
+                SearchTab::Albums => {
+                    if let Some(album) = self.search_albums.get(self.search_selected).cloned() {
+                        self.spawn_append_album_id(album.id, album.title);
+                    }
+                }
+                SearchTab::PlaylistsAll
+                | SearchTab::PlaylistsUser
+                | SearchTab::PlaylistsTidal => {
+                    if let Some(pl) = self.search_playlists.get(self.search_selected).cloned() {
+                        self.spawn_append_playlist_uuid(pl.uuid, pl.title);
+                    }
+                }
+                SearchTab::Artists => {}
+            },
             KeyCode::Char('a') => {
-                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
-                    self.open_add_to_playlist_picker(track.id, track.title);
+                if self.search_tab == SearchTab::Tracks {
+                    if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                        self.open_add_to_playlist_picker(track.id, track.title);
+                    }
                 }
             }
             KeyCode::Char('l') | KeyCode::Char('f') => {
-                if let Some(track) = self.search_results.get(self.search_selected) {
-                    self.spawn_toggle_like(track.id);
+                if self.search_tab == SearchTab::Tracks {
+                    if let Some(track) = self.search_results.get(self.search_selected) {
+                        self.spawn_toggle_like(track.id);
+                    }
                 }
             }
-            KeyCode::Char('r') => {
-                if let Some(track) = self.search_results.get(self.search_selected).cloned() {
-                    let label = format!("{} — {}", track.title, artists_line(&track.artists));
-                    self.spawn_track_radio(track.id, label);
+            KeyCode::Char('g') => match self.search_tab {
+                SearchTab::Tracks => {
+                    if let Some(artist) = self
+                        .search_results
+                        .get(self.search_selected)
+                        .and_then(|t| t.artists.first())
+                        .cloned()
+                    {
+                        self.open_artist_profile(artist.id, Some(artist.name));
+                    }
                 }
-            }
+                SearchTab::Albums => {
+                    if let Some(artist) = self
+                        .search_albums
+                        .get(self.search_selected)
+                        .and_then(|a| a.artists.first())
+                        .cloned()
+                    {
+                        self.open_artist_profile(artist.id, Some(artist.name));
+                    }
+                }
+                SearchTab::Artists => {
+                    if let Some(artist) = self.search_artists.get(self.search_selected).cloned() {
+                        self.open_artist_profile(artist.id, Some(artist.name));
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Char('r') => match self.search_tab {
+                SearchTab::Tracks => {
+                    if let Some(track) = self.search_results.get(self.search_selected).cloned() {
+                        let label = format!("{} — {}", track.title, artists_line(&track.artists));
+                        self.spawn_track_radio(track.id, label);
+                    }
+                }
+                SearchTab::Artists => {
+                    if let Some(artist) = self.search_artists.get(self.search_selected).cloned() {
+                        self.spawn_artist_radio(artist.id, artist.name);
+                    }
+                }
+                _ => {}
+            },
             _ => {}
+        }
+    }
+
+    fn load_selected_artist_release_tracks(&mut self) {
+        if self.artist_tab == ArtistTab::TopTracks {
+            return;
+        }
+        if let Some(album) = self.selected_artist_release().cloned() {
+            if self.artist_loaded_album_id != Some(album.id) {
+                self.spawn_load_artist_album_tracks(album.id);
+            }
+        } else {
+            self.artist_loaded_album_id = None;
+            self.artist_album_tracks.clear();
+            self.artist_album_track_selected = 0;
+        }
+    }
+
+    fn handle_artist_profile_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                if self.artist_tab != ArtistTab::TopTracks && self.artist_pane == ArtistPane::Tracks
+                {
+                    self.artist_pane = ArtistPane::Releases;
+                } else {
+                    let back = self.artist_return_screen;
+                    self.screen = back;
+                }
+            }
+            KeyCode::Char('1') => {
+                self.artist_tab = ArtistTab::Albums;
+                self.artist_pane = ArtistPane::Releases;
+                self.load_selected_artist_release_tracks();
+            }
+            KeyCode::Char('2') => {
+                self.artist_tab = ArtistTab::Eps;
+                self.artist_pane = ArtistPane::Releases;
+                self.load_selected_artist_release_tracks();
+            }
+            KeyCode::Char('3') => {
+                self.artist_tab = ArtistTab::TopTracks;
+            }
+            KeyCode::Char('R') => {
+                if let Some(profile) = &self.artist_profile {
+                    let id = profile.artist.id;
+                    let name = profile.artist.name.clone();
+                    self.spawn_artist_radio(id, name);
+                }
+            }
+            KeyCode::Tab => {
+                if self.artist_tab != ArtistTab::TopTracks {
+                    self.artist_pane = match self.artist_pane {
+                        ArtistPane::Releases => ArtistPane::Tracks,
+                        ArtistPane::Tracks => ArtistPane::Releases,
+                    };
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.artist_tab != ArtistTab::TopTracks {
+                    self.artist_pane = ArtistPane::Releases;
+                }
+            }
+            KeyCode::Right => {
+                if self.artist_tab != ArtistTab::TopTracks {
+                    self.artist_pane = ArtistPane::Tracks;
+                    self.load_selected_artist_release_tracks();
+                }
+            }
+            _ => match self.artist_tab {
+                ArtistTab::TopTracks => {
+                    let tracks = self
+                        .artist_profile
+                        .as_ref()
+                        .map(|p| p.top_tracks.clone())
+                        .unwrap_or_default();
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.artist_top_track_selected =
+                                self.artist_top_track_selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if self.artist_top_track_selected + 1 < tracks.len() {
+                                self.artist_top_track_selected += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if !tracks.is_empty() {
+                                self.spawn_play_tracks(
+                                    tracks,
+                                    self.artist_top_track_selected,
+                                    true,
+                                );
+                            }
+                        }
+                        KeyCode::Char('P') => {
+                            if !tracks.is_empty() {
+                                self.spawn_play_tracks(tracks, 0, true);
+                            }
+                        }
+                        KeyCode::Char('z') => {
+                            if !tracks.is_empty() {
+                                self.spawn_play_tracks_opts(tracks, 0, true, Some(true));
+                            }
+                        }
+                        KeyCode::Char('A') => {
+                            if let Some(t) = tracks.get(self.artist_top_track_selected).cloned() {
+                                self.spawn_append_tracks(vec![t]);
+                            }
+                        }
+                        KeyCode::Char('a') => {
+                            if let Some(t) = tracks.get(self.artist_top_track_selected).cloned() {
+                                self.open_add_to_playlist_picker(t.id, t.title);
+                            }
+                        }
+                        KeyCode::Char('l') | KeyCode::Char('f') => {
+                            if let Some(t) = tracks.get(self.artist_top_track_selected) {
+                                self.spawn_toggle_like(t.id);
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(t) = tracks.get(self.artist_top_track_selected).cloned() {
+                                let label =
+                                    format!("{} — {}", t.title, artists_line(&t.artists));
+                                self.spawn_track_radio(t.id, label);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ArtistTab::Albums | ArtistTab::Eps => match self.artist_pane {
+                    ArtistPane::Releases => {
+                        let count = self.current_artist_releases().len();
+                        match key.code {
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                let idx = match self.artist_tab {
+                                    ArtistTab::Albums => &mut self.artist_album_selected,
+                                    ArtistTab::Eps => &mut self.artist_ep_selected,
+                                    ArtistTab::TopTracks => return,
+                                };
+                                if *idx > 0 {
+                                    *idx -= 1;
+                                    self.load_selected_artist_release_tracks();
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                let idx = match self.artist_tab {
+                                    ArtistTab::Albums => &mut self.artist_album_selected,
+                                    ArtistTab::Eps => &mut self.artist_ep_selected,
+                                    ArtistTab::TopTracks => return,
+                                };
+                                if *idx + 1 < count {
+                                    *idx += 1;
+                                    self.load_selected_artist_release_tracks();
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if count > 0 {
+                                    self.artist_pane = ArtistPane::Tracks;
+                                    self.load_selected_artist_release_tracks();
+                                }
+                            }
+                            KeyCode::Char('P') => {
+                                if let Some(album) = self.selected_artist_release().cloned() {
+                                    if !self.artist_album_tracks.is_empty()
+                                        && self.artist_loaded_album_id == Some(album.id)
+                                    {
+                                        self.spawn_play_tracks(
+                                            self.artist_album_tracks.clone(),
+                                            0,
+                                            true,
+                                        );
+                                    } else {
+                                        self.spawn_play_album_id(album.id, album.title, false);
+                                    }
+                                }
+                            }
+                            KeyCode::Char('z') => {
+                                if let Some(album) = self.selected_artist_release().cloned() {
+                                    if !self.artist_album_tracks.is_empty()
+                                        && self.artist_loaded_album_id == Some(album.id)
+                                    {
+                                        self.spawn_play_tracks_opts(
+                                            self.artist_album_tracks.clone(),
+                                            0,
+                                            true,
+                                            Some(true),
+                                        );
+                                    } else {
+                                        self.spawn_play_album_id(album.id, album.title, true);
+                                    }
+                                }
+                            }
+                            KeyCode::Char('A') => {
+                                if let Some(album) = self.selected_artist_release().cloned() {
+                                    if !self.artist_album_tracks.is_empty()
+                                        && self.artist_loaded_album_id == Some(album.id)
+                                    {
+                                        self.spawn_append_tracks(self.artist_album_tracks.clone());
+                                    } else {
+                                        self.spawn_append_album_id(album.id, album.title);
+                                    }
+                                }
+                            }
+                            KeyCode::Char('r') => {
+                                if let Some(profile) = &self.artist_profile {
+                                    let id = profile.artist.id;
+                                    let name = profile.artist.name.clone();
+                                    self.spawn_artist_radio(id, name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ArtistPane::Tracks => match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.artist_album_track_selected =
+                                self.artist_album_track_selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if self.artist_album_track_selected + 1 < self.artist_album_tracks.len()
+                            {
+                                self.artist_album_track_selected += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if !self.artist_album_tracks.is_empty() {
+                                self.spawn_play_tracks(
+                                    self.artist_album_tracks.clone(),
+                                    self.artist_album_track_selected,
+                                    true,
+                                );
+                            }
+                        }
+                        KeyCode::Char('P') => {
+                            if !self.artist_album_tracks.is_empty() {
+                                self.spawn_play_tracks(self.artist_album_tracks.clone(), 0, true);
+                            }
+                        }
+                        KeyCode::Char('z') => {
+                            if !self.artist_album_tracks.is_empty() {
+                                self.spawn_play_tracks_opts(
+                                    self.artist_album_tracks.clone(),
+                                    self.artist_album_track_selected,
+                                    true,
+                                    Some(true),
+                                );
+                            }
+                        }
+                        KeyCode::Char('A') => {
+                            if let Some(t) = self
+                                .artist_album_tracks
+                                .get(self.artist_album_track_selected)
+                                .cloned()
+                            {
+                                self.spawn_append_tracks(vec![t]);
+                            }
+                        }
+                        KeyCode::Char('a') => {
+                            if let Some(t) = self
+                                .artist_album_tracks
+                                .get(self.artist_album_track_selected)
+                                .cloned()
+                            {
+                                self.open_add_to_playlist_picker(t.id, t.title);
+                            }
+                        }
+                        KeyCode::Char('l') | KeyCode::Char('f') => {
+                            if let Some(t) = self
+                                .artist_album_tracks
+                                .get(self.artist_album_track_selected)
+                            {
+                                self.spawn_toggle_like(t.id);
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(t) = self
+                                .artist_album_tracks
+                                .get(self.artist_album_track_selected)
+                                .cloned()
+                            {
+                                let label =
+                                    format!("{} — {}", t.title, artists_line(&t.artists));
+                                self.spawn_track_radio(t.id, label);
+                            }
+                        }
+                        _ => {}
+                    },
+                },
+            },
         }
     }
 
@@ -1421,7 +2059,10 @@ impl App {
                 match res {
                     Ok(msg) => {
                         self.path_configured = install::status()
-                            .map(|s| s.in_current_path || !s.configured_targets.is_empty())
+                            .map(|s| {
+                                s.exe_installed
+                                    && (s.in_current_path || !s.configured_targets.is_empty())
+                            })
                             .unwrap_or(!self.path_configured);
                         let first_line = msg.lines().next().unwrap_or(&msg).to_string();
                         self.set_info(first_line);
@@ -1987,25 +2628,236 @@ impl App {
         });
     }
 
-    fn spawn_search_tracks(&mut self, query: String) {
+    fn spawn_search(&mut self, query: String, tab: SearchTab) {
         self.search_loading = true;
         let config = self.config.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let res = match api::authenticated_client(&config) {
+            let result = match api::authenticated_client(&config) {
                 Ok(client) => {
                     let mut sq = SearchQuery::new(&query);
-                    sq.limit = Some(25);
-                    sq.search_types = Some(vec![ResourceType::Track]);
+                    match tab {
+                        SearchTab::Tracks => {
+                            sq.limit = Some(25);
+                            sq.search_types = Some(vec![ResourceType::Track]);
+                        }
+                        SearchTab::Artists => {
+                            sq.limit = Some(25);
+                            sq.search_types = Some(vec![ResourceType::Artist]);
+                        }
+                        SearchTab::Albums => {
+                            sq.limit = Some(25);
+                            sq.search_types = Some(vec![ResourceType::Album]);
+                        }
+                        SearchTab::PlaylistsAll => {
+                            sq.limit = Some(30);
+                            sq.include_user_playlists = Some(true);
+                            sq.search_types = Some(vec![ResourceType::Playlist]);
+                        }
+                        SearchTab::PlaylistsUser => {
+                            sq.limit = Some(60);
+                            sq.include_user_playlists = Some(true);
+                            sq.search_types = Some(vec![ResourceType::Playlist]);
+                        }
+                        SearchTab::PlaylistsTidal => {
+                            sq.limit = Some(60);
+                            sq.include_user_playlists = Some(false);
+                            sq.search_types = Some(vec![ResourceType::Playlist]);
+                        }
+                    }
                     client
                         .search(sq)
                         .await
-                        .map(|r| r.tracks.items)
+                        .map(|r| {
+                            let playlists = match tab {
+                                SearchTab::PlaylistsUser => api::filter_playlists_by_origin(
+                                    r.playlists.items,
+                                    api::PlaylistOrigin::User,
+                                ),
+                                SearchTab::PlaylistsTidal => api::filter_playlists_by_origin(
+                                    r.playlists.items,
+                                    api::PlaylistOrigin::Tidal,
+                                ),
+                                _ => r.playlists.items,
+                            };
+                            TuiSearchResults {
+                                tracks: r.tracks.items,
+                                artists: r.artists.items,
+                                albums: r.albums.items,
+                                playlists,
+                            }
+                        })
                         .map_err(|e| format!("{e:#}"))
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send(BgEvent::SearchCompleted(res));
+            let _ = tx.send(BgEvent::SearchCompleted { tab, result });
+        });
+    }
+
+    fn spawn_load_artist_profile(&mut self, artist_id: u64) {
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => api::fetch_artist_profile(&config, &client, artist_id)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::ArtistProfileLoaded { artist_id, result });
+        });
+    }
+
+    fn spawn_load_artist_album_tracks(&mut self, album_id: u64) {
+        self.artist_loaded_album_id = Some(album_id);
+        self.artist_album_tracks_loading = true;
+        self.artist_album_tracks.clear();
+        self.artist_album_track_selected = 0;
+
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match api::authenticated_client(&config) {
+                Ok(client) => client
+                    .album_tracks(album_id, Some(0), Some(100))
+                    .await
+                    .map(|p| p.items)
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::ArtistAlbumTracksLoaded { album_id, result });
+        });
+    }
+
+    fn spawn_play_album_id(&mut self, album_id: u64, title: String, shuffle: bool) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Loading \"{title}\" for playback…"));
+        self.open_screen(Screen::Player);
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match client
+                    .album_tracks(album_id, Some(0), Some(player::MAX_QUEUE as u32))
+                    .await
+                {
+                    Ok(page) => tokio::task::spawn_blocking(move || {
+                        player::play_tracks(
+                            &page.items,
+                            quality,
+                            0,
+                            if shuffle { Some(true) } else { None },
+                        )
+                        .map(|metas| {
+                            format!(
+                                "Playing \"{title}\" ({} tracks{})",
+                                metas.len(),
+                                if shuffle { ", shuffled" } else { "" }
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_append_album_id(&mut self, album_id: u64, title: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Queueing \"{title}\"…"));
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match client
+                    .album_tracks(album_id, Some(0), Some(player::MAX_QUEUE as u32))
+                    .await
+                {
+                    Ok(page) => tokio::task::spawn_blocking(move || {
+                        player::append_tracks(&page.items, quality)
+                            .map(|metas| format!("Queued \"{title}\" ({} tracks).", metas.len()))
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_append_playlist_uuid(&mut self, uuid: String, title: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Queueing playlist \"{title}\"…"));
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match client
+                    .playlist_tracks(&uuid, Some(0), Some(player::MAX_QUEUE as u32))
+                    .await
+                {
+                    Ok(page) => tokio::task::spawn_blocking(move || {
+                        player::append_tracks(&page.items, quality)
+                            .map(|metas| format!("Queued \"{title}\" ({} tracks).", metas.len()))
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
+        });
+    }
+
+    fn spawn_artist_radio(&mut self, artist_id: u64, artist_name: String) {
+        if !self.require_login_toast() {
+            return;
+        }
+        self.set_info(format!("Starting Artist Radio for {artist_name}…"));
+        self.open_screen(Screen::Player);
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match api::authenticated_client(&config) {
+                Ok(client) => match api::fetch_artist_radio(&config, &client, artist_id, 50).await {
+                    Ok(tracks) => tokio::task::spawn_blocking(move || {
+                        player::play_tracks(&tracks, quality, 0, None)
+                            .map(|metas| {
+                                format!(
+                                    "Artist Radio ({artist_name}) — {} tracks queued",
+                                    metas.len()
+                                )
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("{e}"))),
+                    Err(e) => Err(format!("{e:#}")),
+                },
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(BgEvent::PlaybackStarted(res));
         });
     }
 

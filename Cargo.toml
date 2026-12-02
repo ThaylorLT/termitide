@@ -1,6 +1,6 @@
 [package]
 name = "termitide"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Self-contained Linux & Windows CLI + interactive TUI for TIDAL with built-in audio playback (no mpv or external players required)"
 license = "MIT"

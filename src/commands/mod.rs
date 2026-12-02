@@ -1,4 +1,5 @@
 pub mod app;
+pub mod artist;
 pub mod auth;
 pub mod favorites;
 pub mod lastfm;

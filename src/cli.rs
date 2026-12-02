@@ -67,8 +67,16 @@ pub enum Command {
         query: Vec<String>,
         #[arg(long = "type", value_enum, default_value = "all")]
         kind: SearchKind,
+        /// Filter playlist results by creator: all, user, or tidal
+        #[arg(long = "playlist-filter", value_enum, default_value = "all")]
+        playlist_filter: PlaylistFilter,
         #[arg(long, default_value = "10")]
         limit: u32,
+    },
+    /// View an artist profile with albums, EPs & singles, and top tracks
+    Artist {
+        #[command(subcommand)]
+        command: ArtistCommand,
     },
     /// Play music directly in the terminal using the built-in audio engine
     Play(PlayArgs),
@@ -107,7 +115,7 @@ pub enum Command {
         #[command(subcommand)]
         command: LastfmCommand,
     },
-    /// Add or remove termitide from your system PATH (Linux & Windows)
+    /// Install or remove termitide in your system PATH bin folder (Linux & Windows)
     Path {
         #[command(subcommand)]
         command: Option<PathCommand>,
@@ -133,13 +141,54 @@ pub enum AuthCommand {
     Status,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SearchKind {
     All,
     Track,
     Album,
     Artist,
     Playlist,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PlaylistFilter {
+    All,
+    User,
+    Tidal,
+}
+
+impl From<PlaylistFilter> for crate::api::PlaylistOrigin {
+    fn from(value: PlaylistFilter) -> Self {
+        match value {
+            PlaylistFilter::All => crate::api::PlaylistOrigin::All,
+            PlaylistFilter::User => crate::api::PlaylistOrigin::User,
+            PlaylistFilter::Tidal => crate::api::PlaylistOrigin::Tidal,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum ArtistCommand {
+    /// Show full artist profile (bio, top tracks, albums, and EPs & singles)
+    Show {
+        /// Artist ID or artist name
+        target: Vec<String>,
+    },
+    /// List an artist's studio albums
+    Albums {
+        /// Artist ID or artist name
+        target: Vec<String>,
+    },
+    /// List an artist's EPs & singles
+    Eps {
+        /// Artist ID or artist name
+        target: Vec<String>,
+    },
+    /// List an artist's top tracks
+    Tracks {
+        /// Artist ID or artist name
+        target: Vec<String>,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -396,10 +445,10 @@ pub enum RadioCommand {
 
 #[derive(Subcommand)]
 pub enum PathCommand {
-    /// Add termitide's directory to your user PATH so it can be run from any folder
+    /// Install termitide into your user PATH bin folder (~/.local/bin or %LOCALAPPDATA%\Programs\termitide)
     Add,
-    /// Remove termitide's directory from your user PATH
+    /// Remove the installed termitide binary and its PATH entry
     Remove,
-    /// Show whether termitide is currently in PATH
+    /// Show whether termitide is installed and active in PATH
     Status,
 }
