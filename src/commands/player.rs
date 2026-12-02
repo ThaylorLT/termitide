@@ -106,6 +106,26 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+pub fn kill(json_output: bool) -> Result<()> {
+    let summary = crate::player::ipc::kill_all_processes();
+    if json_output {
+        return crate::output::print_json(&summary);
+    }
+    if summary.stopped_gracefully && summary.killed_pids.is_empty() {
+        println!("Stopped background player daemon.");
+    } else if !summary.killed_pids.is_empty() {
+        let pids: Vec<String> = summary.killed_pids.iter().map(u32::to_string).collect();
+        println!(
+            "Killed {} background termitide process(es) (PID: {}).",
+            summary.killed_pids.len(),
+            pids.join(", ")
+        );
+    } else {
+        println!("No background termitide processes were running.");
+    }
+    Ok(())
+}
+
 pub fn volume(level: u8) -> Result<()> {
     let level = level.min(100);
     PlayerClient::connect()?.set_volume(level)?;

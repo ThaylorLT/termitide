@@ -124,7 +124,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Player Window | `l` / `f` | Toggle **Liked Songs** (`♥`, synced to Last.fm when enabled) |
 | Player Window | `a` | Add current track to a playlist |
 | Player Window | `↑` / `↓`, `c`, `R` | Scroll lyrics / re-enable auto-sync / refresh lyrics |
-| Player Window | `s` | Stop playback |
+| Player Window | `s` / `Shift+K` | Stop playback / Force-kill all background processes |
 | Playlists | `Tab` / `←` / `→` | Switch between Playlists & Tracks panes |
 | Playlists | `c` / `e` / `Shift+D` | Create / Edit / Delete playlist |
 | Playlists | `+` / `t` / `d` | Search & add track / Add currently playing track / Remove track |
@@ -139,17 +139,18 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Liked Songs | `PgUp` / `PgDn` / `g` / `G` | Fast page / jump to top or bottom of all liked songs |
 | Queue | `Enter` / `z` / `r` | Jump to track / Toggle Shuffle / Start Track Radio |
 | Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
-| Account | `p` / `U` | Install or remove from system PATH / Check & install latest update |
+| Account | `p` / `U` / `Shift+K` | Install or remove from system PATH / Check & install update / Kill all background processes |
 
 ---
 
 ## CLI Commands
 
 ```sh
-# System PATH & Self-Update
+# System PATH, Process Control & Self-Update
 termitide path add           # Install binary as `termitide` into ~/.local/bin (Linux) or %LOCALAPPDATA%\Programs\termitide\termitide.exe (Windows) & add to PATH
 termitide path status        # Check whether termitide is installed and active in PATH
 termitide path remove        # Remove installed binary and PATH entry
+termitide kill               # Stop & forcefully kill all background termitide processes (also `termitide player kill`)
 termitide update --check     # Check if a newer GitHub Release is available
 termitide update             # Download, verify SHA-256, and update in place
 

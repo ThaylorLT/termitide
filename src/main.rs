@@ -134,6 +134,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             PlayerCommand::Prev => commands::player::prev()?,
             PlayerCommand::Seek { offset } => commands::player::seek(&offset)?,
             PlayerCommand::Stop => commands::player::stop()?,
+            PlayerCommand::Kill => commands::player::kill(json)?,
             PlayerCommand::Status => commands::player::status(json)?,
             PlayerCommand::Lyrics => commands::player::show_lyrics(&config, json).await?,
             PlayerCommand::Volume { level } => commands::player::volume(level)?,
@@ -262,6 +263,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             PathCommand::Remove => commands::system::path_remove()?,
             PathCommand::Status => commands::system::path_status(json)?,
         },
+        Command::Kill => commands::player::kill(json)?,
         Command::Update { check, force } => commands::system::update(check, force, json).await?,
     }
     Ok(())

@@ -1063,6 +1063,7 @@ impl App {
             KeyCode::Char('+') | KeyCode::Char('=') => self.player_adjust_volume(5),
             KeyCode::Char('-') | KeyCode::Char('_') => self.player_adjust_volume(-5),
             KeyCode::Char('s') => self.player_stop(),
+            KeyCode::Char('K') => self.player_kill_all(),
             KeyCode::Char('l') | KeyCode::Char('f') => {
                 if let Some(track) = self.player.current_track().cloned() {
                     self.spawn_toggle_like(track.track_id);
@@ -2075,6 +2076,7 @@ impl App {
                     self.spawn_self_update();
                 }
             }
+            KeyCode::Char('K') => self.player_kill_all(),
             _ => {}
         }
     }
@@ -2484,6 +2486,22 @@ impl App {
             self.set_info("Player stopped.");
         } else {
             self.set_info("Player is already stopped.");
+        }
+    }
+
+    fn player_kill_all(&mut self) {
+        let summary = ipc::kill_all_processes();
+        self.player = PlayerSnapshot::default();
+        self.lyrics = LyricsState::Idle;
+        if !summary.killed_pids.is_empty() {
+            self.set_info(format!(
+                "Killed {} background termitide process(es).",
+                summary.killed_pids.len()
+            ));
+        } else if summary.stopped_gracefully {
+            self.set_info("Stopped background player daemon.");
+        } else {
+            self.set_info("No background termitide processes running.");
         }
     }
 

@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod engine;
 pub mod ipc;
+pub mod mediakeys;
 pub mod queue;
 
 use crate::api;

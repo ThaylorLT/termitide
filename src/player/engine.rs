@@ -741,6 +741,8 @@ pub async fn run_daemon(config: Config) -> Result<()> {
 
     let state = Arc::new(Mutex::new(DaemonState::new(config, Arc::clone(&audio))));
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<DaemonRequest>();
+    let _media_listener = crate::player::mediakeys::MediaKeyListener::start(media_tx);
 
     // Track-completion auto-advance & Last.fm scrobble watcher.
     let watcher_state = Arc::clone(&state);
@@ -763,6 +765,9 @@ pub async fn run_daemon(config: Config) -> Result<()> {
             _ = shutdown_rx.recv() => {
                 break;
             }
+            Some(media_req) = media_rx.recv() => {
+                let _ = process_request(media_req, &state, &shutdown_tx).await;
+            }
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 let conn_state = Arc::clone(&state);
@@ -774,6 +779,7 @@ pub async fn run_daemon(config: Config) -> Result<()> {
         }
     }
 
+    drop(_media_listener);
     audio.shutdown();
     cleanup_runtime_files();
     Ok(())

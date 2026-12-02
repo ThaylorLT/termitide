@@ -663,7 +663,9 @@ pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
             " Add to PATH   "
         }),
         Span::styled("[U]", Style::default().fg(ACCENT)),
-        Span::raw(" Check & Install Update"),
+        Span::raw(" Check & Install Update   "),
+        Span::styled("[K]", Style::default().fg(Color::Red)),
+        Span::raw(" Kill Background Processes"),
     ]));
 
     let p = Paragraph::new(lines)

@@ -120,6 +120,9 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<PathCommand>,
     },
+    /// Stop and forcefully kill all background termitide processes
+    #[command(alias = "kill-all", alias = "killall")]
+    Kill,
     /// Check for updates and install the latest GitHub Release automatically
     Update {
         /// Only check if a newer version is available without installing
@@ -242,6 +245,8 @@ pub enum PlayerCommand {
     },
     /// Stop the player and clean up
     Stop,
+    /// Forcefully kill all background termitide processes
+    Kill,
     /// Show what is playing
     Status,
     /// Show lyrics for the currently playing track

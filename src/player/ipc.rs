@@ -410,6 +410,160 @@ fn spawn_daemon() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KillSummary {
+    pub stopped_gracefully: bool,
+    pub killed_pids: Vec<u32>,
+}
+
+/// Returns `true` if a process executable/comm name belongs to `termitide`
+/// (e.g. `termitide`, `termitide.exe`, `termitide-windows-x86_64.exe`, `termitide-linux-x86_64`).
+pub fn is_termitide_process_name(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    stem == "termitide" || stem.starts_with("termitide-")
+}
+
+/// Gracefully stop the active player daemon and forcefully terminate any remaining
+/// background `termitide` processes (excluding the current process), cleaning up runtime files.
+pub fn kill_all_processes() -> KillSummary {
+    let self_pid = std::process::id();
+    let mut summary = KillSummary::default();
+
+    // 1. Try graceful IPC Quit first so audio and media keys shut down cleanly.
+    let recorded_pid = read_daemon_info().map(|i| i.pid).filter(|&p| p != 0 && p != self_pid);
+    if let Ok(stream) = open_connection() {
+        let mut client = PlayerClient { stream };
+        if client.send(&DaemonRequest::Quit).is_ok() {
+            summary.stopped_gracefully = true;
+            std::thread::sleep(Duration::from_millis(180));
+        }
+    }
+
+    // 2. Force-kill the recorded daemon PID and all other `termitide` processes.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Some(pid) = recorded_pid {
+            let status = std::process::Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                summary.killed_pids.push(pid);
+            }
+        }
+
+        // Kill any other `termitide` / `termitide-*` processes except ourselves.
+        let ps_script = format!(
+            "$self = {self_pid}; \
+             Get-Process -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Id -ne $self -and ($_.ProcessName -eq 'termitide' -or $_.ProcessName -like 'termitide-*') }} | \
+             ForEach-Object {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $_.Id }}"
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    if pid != self_pid && !summary.killed_pids.contains(&pid) {
+                        summary.killed_pids.push(pid);
+                    }
+                }
+            }
+        } else {
+            // Fallback if PowerShell is unavailable.
+            let _ = std::process::Command::new("taskkill")
+                .args([
+                    "/F",
+                    "/FI",
+                    &format!("PID ne {self_pid}"),
+                    "/IM",
+                    "termitide.exe",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let mut target_pids: Vec<u32> = Vec::new();
+        if let Some(pid) = recorded_pid {
+            target_pids.push(pid);
+        }
+
+        // Scan /proc on Linux for all other termitide processes.
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == self_pid || target_pids.contains(&pid) {
+                    continue;
+                }
+                let pdir = entry.path();
+                let comm_matches = std::fs::read_to_string(pdir.join("comm"))
+                    .map(|c| is_termitide_process_name(&c))
+                    .unwrap_or(false);
+                let cmdline_matches = std::fs::read(pdir.join("cmdline"))
+                    .map(|bytes| {
+                        bytes
+                            .split(|&b| b == 0)
+                            .next()
+                            .and_then(|arg0| std::str::from_utf8(arg0).ok())
+                            .is_some_and(is_termitide_process_name)
+                    })
+                    .unwrap_or(false);
+                if comm_matches || cmdline_matches {
+                    target_pids.push(pid);
+                }
+            }
+        }
+
+        // Send SIGTERM first, then SIGKILL to any survivors.
+        let mut signaled = Vec::new();
+        for pid in target_pids {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if rc == 0 {
+                signaled.push(pid);
+            }
+        }
+        if !signaled.is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+            for pid in &signaled {
+                // Signal 0 checks if the process is still alive.
+                let alive = unsafe { libc::kill(*pid as libc::pid_t, 0) == 0 };
+                if alive {
+                    unsafe {
+                        let _ = libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+                summary.killed_pids.push(*pid);
+            }
+        }
+    }
+
+    cleanup_runtime_files();
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +598,20 @@ mod tests {
             ..snap
         };
         assert_eq!(overflow.progress_ratio(), 1.0);
+    }
+
+    #[test]
+    fn matches_termitide_process_names_across_platforms() {
+        assert!(is_termitide_process_name("termitide"));
+        assert!(is_termitide_process_name("termitide.exe"));
+        assert!(is_termitide_process_name("TERMITIDE.EXE"));
+        assert!(is_termitide_process_name("/home/user/.local/bin/termitide"));
+        assert!(is_termitide_process_name(
+            "C:\\Users\\Alice\\Downloads\\termitide-windows-x86_64.exe"
+        ));
+        assert!(is_termitide_process_name("termitide-linux-x86_64"));
+        assert!(!is_termitide_process_name("bash"));
+        assert!(!is_termitide_process_name("tidal.exe"));
+        assert!(!is_termitide_process_name("my-termitide-wrapper"));
     }
 }
