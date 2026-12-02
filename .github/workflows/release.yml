@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.1)"
+        description: "Release tag (e.g. v0.5.2)"
         required: true
-        default: "v0.5.1"
+        default: "v0.5.2"
 
 permissions:
   contents: write
@@ -129,10 +129,10 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **Clean System PATH Installation**: \`termitide path add\` now installs and renames the binary into your standard user PATH bin folder (\`~/.local/bin/termitide\` on Linux, \`%LOCALAPPDATA%\\Programs\\termitide\\termitide.exe\` on Windows) instead of adding your \`Downloads\` folder to \`PATH\`, so you can run \`termitide\` (without \`.exe\` on Windows) from any terminal.
-          - **Search Filter for User & TIDAL Playlists**: Filter search results by User-created or TIDAL-created playlists (\`termitide search <query> --type playlist --playlist-filter user|tidal\`, plus 6 filter tabs in TUI Search).
-          - **Artist Profiles (Albums, EPs & Singles, Top Tracks)**: Browse full artist profiles via \`termitide artist show|albums|eps|tracks <artist>\` or in the interactive TUI Artist Profile screen.
-          - **Last.fm Scrobbling & Sync**, **TIDAL Mixes & Radio**, **Reversible Queue Shuffle**, and **Self-Update** (\`termitide update\`).
+          - **Windows Global Media Keys**: Built-in audio daemon now responds directly to hardware Play/Pause, Next, Previous, and Stop media keys on Windows.
+          - **Kill All Background Processes**: Forcefully stop and clean up all background \`termitide\` processes via \`termitide kill\` (\`termitide player kill\`), or press \`Shift+K\` in the TUI Player Window / Account screen.
+          - **Playlist Search Fix**: Fixed TIDAL API errors when filtering search results by User-created or TIDAL-created playlists (clamped API limit to 50, added lenient deserialization for user playlists and endpoint fallback).
+          - **Clean System PATH Installation & Artist Profiles**: \`termitide path add\` installs to \`~/.local/bin/termitide\` (Linux) or \`%LOCALAPPDATA%\\Programs\\termitide\\termitide.exe\` (Windows); browse Artist Profiles with Albums, EPs & Singles, and Top Tracks.
 
           ### Downloads
           | Platform | Archive | Standalone Binary |

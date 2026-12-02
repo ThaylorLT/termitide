@@ -64,7 +64,7 @@ Download the latest pre-built binary for Linux (`x86_64`) or Windows (`x86_64`) 
 
 ### Linux
 ```sh
-tar -xzf termitide-v0.5.1-linux-x86_64.tar.gz
+tar -xzf termitide-v0.5.2-linux-x86_64.tar.gz
 chmod +x termitide
 ./termitide path add        # Optional: installs binary to ~/.local/bin/termitide & adds ~/.local/bin to PATH
 ./termitide auth login      # OAuth2 device flow (opens your browser)
@@ -74,7 +74,7 @@ chmod +x termitide
 
 ### Windows (PowerShell / Windows Terminal)
 ```powershell
-Expand-Archive termitide-v0.5.1-windows-x86_64.zip -DestinationPath .\termitide
+Expand-Archive termitide-v0.5.2-windows-x86_64.zip -DestinationPath .\termitide
 cd .\termitide
 .\termitide.exe path add       # Optional: installs to %LOCALAPPDATA%\Programs\termitide\termitide.exe & adds it to User PATH (run `termitide` without `.exe` from any folder)
 .\termitide.exe auth login     # OAuth2 device flow (opens your browser)
