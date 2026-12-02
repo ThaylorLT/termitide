@@ -2634,61 +2634,44 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = match api::authenticated_client(&config) {
-                Ok(client) => {
-                    let mut sq = SearchQuery::new(&query);
-                    match tab {
-                        SearchTab::Tracks => {
-                            sq.limit = Some(25);
-                            sq.search_types = Some(vec![ResourceType::Track]);
-                        }
-                        SearchTab::Artists => {
-                            sq.limit = Some(25);
-                            sq.search_types = Some(vec![ResourceType::Artist]);
-                        }
-                        SearchTab::Albums => {
-                            sq.limit = Some(25);
-                            sq.search_types = Some(vec![ResourceType::Album]);
-                        }
-                        SearchTab::PlaylistsAll => {
-                            sq.limit = Some(30);
-                            sq.include_user_playlists = Some(true);
-                            sq.search_types = Some(vec![ResourceType::Playlist]);
-                        }
-                        SearchTab::PlaylistsUser => {
-                            sq.limit = Some(60);
-                            sq.include_user_playlists = Some(true);
-                            sq.search_types = Some(vec![ResourceType::Playlist]);
-                        }
-                        SearchTab::PlaylistsTidal => {
-                            sq.limit = Some(60);
-                            sq.include_user_playlists = Some(false);
-                            sq.search_types = Some(vec![ResourceType::Playlist]);
-                        }
+                Ok(client) => match tab {
+                    SearchTab::PlaylistsAll
+                    | SearchTab::PlaylistsUser
+                    | SearchTab::PlaylistsTidal => {
+                        let origin = match tab {
+                            SearchTab::PlaylistsUser => api::PlaylistOrigin::User,
+                            SearchTab::PlaylistsTidal => api::PlaylistOrigin::Tidal,
+                            _ => api::PlaylistOrigin::All,
+                        };
+                        api::search_playlists(&config, &client, &query, origin, 30)
+                            .await
+                            .map(|playlists| TuiSearchResults {
+                                playlists,
+                                ..Default::default()
+                            })
+                            .map_err(|e| format!("{e:#}"))
                     }
-                    client
-                        .search(sq)
-                        .await
-                        .map(|r| {
-                            let playlists = match tab {
-                                SearchTab::PlaylistsUser => api::filter_playlists_by_origin(
-                                    r.playlists.items,
-                                    api::PlaylistOrigin::User,
-                                ),
-                                SearchTab::PlaylistsTidal => api::filter_playlists_by_origin(
-                                    r.playlists.items,
-                                    api::PlaylistOrigin::Tidal,
-                                ),
-                                _ => r.playlists.items,
-                            };
-                            TuiSearchResults {
+                    SearchTab::Tracks | SearchTab::Artists | SearchTab::Albums => {
+                        let mut sq = SearchQuery::new(&query);
+                        sq.limit = Some(25);
+                        sq.search_types = Some(vec![match tab {
+                            SearchTab::Tracks => ResourceType::Track,
+                            SearchTab::Artists => ResourceType::Artist,
+                            SearchTab::Albums => ResourceType::Album,
+                            _ => unreachable!(),
+                        }]);
+                        client
+                            .search(sq)
+                            .await
+                            .map(|r| TuiSearchResults {
                                 tracks: r.tracks.items,
                                 artists: r.artists.items,
                                 albums: r.albums.items,
-                                playlists,
-                            }
-                        })
-                        .map_err(|e| format!("{e:#}"))
-                }
+                                playlists: Vec::new(),
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                },
                 Err(e) => Err(format!("{e:#}")),
             };
             let _ = tx.send(BgEvent::SearchCompleted { tab, result });

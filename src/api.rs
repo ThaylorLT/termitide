@@ -234,6 +234,52 @@ async fn tidal_get_json_with_refresh(
     }
 }
 
+async fn tidal_get_json_query_with_refresh(
+    config: &Config,
+    client: &TidalClient,
+    path: &str,
+    params: &[(&str, String)],
+) -> Result<serde_json::Value> {
+    let http = http_client()?;
+    let mut stored = auth::load()?.ok_or(CliError::AuthRequired)?;
+    let mut refreshed = false;
+
+    loop {
+        let cc = stored.country_code.as_deref().unwrap_or("US");
+        let url = format!("{TIDAL_API_BASE}{path}");
+        let mut all_params: Vec<(&str, String)> = params.to_vec();
+        all_params.push(("countryCode", cc.to_string()));
+        let resp = http
+            .get(&url)
+            .bearer_auth(&stored.access_token)
+            .header("x-tidal-token", config.client_id())
+            .query(&all_params)
+            .send()
+            .await
+            .with_context(|| format!("requesting TIDAL endpoint {path}"))?;
+
+        if resp.status().as_u16() == 401 && !refreshed {
+            refreshed = true;
+            let _ = client.favorite_tracks(Some(0), Some(1), None, None).await;
+            if let Ok(Some(updated)) = auth::load() {
+                stored = updated;
+                continue;
+            }
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("TIDAL API returned {status} for {path}: {body}");
+        }
+
+        return resp
+            .json::<serde_json::Value>()
+            .await
+            .with_context(|| format!("parsing JSON from {path}"));
+    }
+}
+
 /// Extract `TidalMix` entries from a TIDAL `/v1/pages/*` or `/v1/users/*/favorites/mixes` payload.
 pub fn parse_mixes_from_json(root: &serde_json::Value) -> Vec<TidalMix> {
     let mut out = Vec::new();
@@ -612,6 +658,184 @@ pub fn filter_playlists_by_origin(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LenientPlaylistCreator {
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LenientPlaylist {
+    uuid: String,
+    title: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    creator: Option<LenientPlaylistCreator>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    number_of_tracks: Option<u32>,
+    #[serde(default)]
+    number_of_videos: Option<u32>,
+    #[serde(default)]
+    duration: Option<u32>,
+    #[serde(default)]
+    popularity: Option<u32>,
+    #[serde(default)]
+    last_updated: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default)]
+    last_item_added_at: Option<String>,
+    #[serde(rename = "type", default)]
+    playlist_type: Option<String>,
+    #[serde(default)]
+    public_playlist: Option<bool>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    square_image: Option<String>,
+    #[serde(default)]
+    custom_image_url: Option<String>,
+    #[serde(default)]
+    promoted_artists: Option<Vec<tidalrs::ArtistSummary>>,
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+fn try_parse_playlist(val: &serde_json::Value) -> Option<tidalrs::Playlist> {
+    if let Ok(pl) = serde_json::from_value::<tidalrs::Playlist>(val.clone()) {
+        return (!pl.uuid.is_empty()).then_some(pl);
+    }
+    let raw: LenientPlaylist = serde_json::from_value(val.clone()).ok()?;
+    if raw.uuid.is_empty() || raw.title.is_empty() {
+        return None;
+    }
+    Some(tidalrs::Playlist {
+        uuid: raw.uuid,
+        title: raw.title,
+        url: raw.url.unwrap_or_default(),
+        creator: tidalrs::PlaylistCreator {
+            id: raw.creator.and_then(|c| c.id),
+        },
+        description: raw.description.unwrap_or_default(),
+        number_of_tracks: raw.number_of_tracks.unwrap_or(0),
+        number_of_videos: raw.number_of_videos.unwrap_or(0),
+        duration: raw.duration.unwrap_or(0),
+        popularity: raw.popularity.unwrap_or(0),
+        last_updated: raw.last_updated.unwrap_or_default(),
+        created: raw.created.unwrap_or_default(),
+        last_item_added_at: raw.last_item_added_at,
+        playlist_type: raw.playlist_type,
+        public_playlist: raw.public_playlist.unwrap_or(true),
+        image: raw.image,
+        square_image: raw.square_image,
+        custom_image_url: raw.custom_image_url,
+        promoted_artists: raw.promoted_artists,
+        etag: raw.etag,
+    })
+}
+
+/// Leniently parse playlists from either `/v1/search/top-hits` (`playlists.items`)
+/// or `/v1/search/playlists` (`items`), tolerating `null` or missing optional fields
+/// commonly returned on user-created playlists.
+pub fn parse_playlists_from_json(root: &serde_json::Value) -> Vec<tidalrs::Playlist> {
+    let items = root
+        .get("playlists")
+        .and_then(|p| p.get("items"))
+        .and_then(|v| v.as_array())
+        .or_else(|| root.get("items").and_then(|v| v.as_array()));
+
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::new();
+    for item in arr {
+        if let Some(pl) = try_parse_playlist(item) {
+            if seen.insert(pl.uuid.clone()) {
+                out.push(pl);
+            }
+        }
+    }
+    out
+}
+
+/// Search TIDAL playlists with safe limit clamping (TIDAL caps `/search/top-hits` at 50),
+/// lenient JSON deserialization for user playlists, and origin filtering (`All`, `User`, `Tidal`).
+pub async fn search_playlists(
+    config: &Config,
+    client: &TidalClient,
+    query: &str,
+    origin: PlaylistOrigin,
+    limit: u32,
+) -> Result<Vec<tidalrs::Playlist>> {
+    let target_limit = limit.clamp(1, 50);
+    let req_limit = match origin {
+        PlaylistOrigin::All => target_limit,
+        PlaylistOrigin::User | PlaylistOrigin::Tidal => target_limit.max(50),
+    };
+    let include_user = if origin == PlaylistOrigin::Tidal {
+        "false"
+    } else {
+        "true"
+    };
+
+    let attempts: [(&str, Vec<(&str, String)>); 3] = [
+        (
+            "/search/top-hits",
+            vec![
+                ("query", query.to_string()),
+                ("types", "PLAYLISTS".to_string()),
+                ("limit", req_limit.to_string()),
+                ("includeUserPlaylists", include_user.to_string()),
+                ("locale", "en_US".to_string()),
+                ("deviceType", "BROWSER".to_string()),
+            ],
+        ),
+        (
+            "/search/playlists",
+            vec![
+                ("query", query.to_string()),
+                ("limit", req_limit.min(30).to_string()),
+                ("locale", "en_US".to_string()),
+                ("deviceType", "BROWSER".to_string()),
+            ],
+        ),
+        (
+            "/search/top-hits",
+            vec![
+                ("query", query.to_string()),
+                ("types", "PLAYLISTS".to_string()),
+                ("limit", target_limit.min(25).to_string()),
+                ("locale", "en_US".to_string()),
+                ("deviceType", "BROWSER".to_string()),
+            ],
+        ),
+    ];
+
+    let mut last_err = None;
+    for (path, params) in attempts {
+        match tidal_get_json_query_with_refresh(config, client, path, &params).await {
+            Ok(json) => {
+                let parsed = parse_playlists_from_json(&json);
+                let mut filtered = filter_playlists_by_origin(parsed, origin);
+                filtered.truncate(target_limit as usize);
+                return Ok(filtered);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("playlist search failed")))
+}
+
 // ============================================================================
 // Artist Profiles (Albums, EPs & Singles, Top Tracks, Bio)
 // ============================================================================
@@ -916,5 +1140,55 @@ mod tests {
             strip_tidal_markup(raw),
             "Electronic pioneer Aphex Twin released classic works."
         );
+    }
+
+    #[test]
+    fn parses_lenient_user_and_tidal_playlists_with_null_fields() {
+        let payload = json!({
+            "playlists": {
+                "items": [
+                    {
+                        "uuid": "user-uuid-1",
+                        "title": "My Late Night Mix",
+                        "description": null,
+                        "creator": { "id": 555123 },
+                        "numberOfTracks": 24,
+                        "duration": 4200,
+                        "type": "USER",
+                        "publicPlaylist": true
+                    },
+                    {
+                        "uuid": "editorial-uuid-1",
+                        "title": "TIDAL Ambient",
+                        "description": null,
+                        "creator": null,
+                        "numberOfTracks": 50,
+                        "duration": 9000,
+                        "type": "EDITORIAL"
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_playlists_from_json(&payload);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].uuid, "user-uuid-1");
+        assert!(is_user_playlist(&parsed[0]));
+        assert_eq!(parsed[1].uuid, "editorial-uuid-1");
+        assert!(!is_user_playlist(&parsed[1]));
+
+        let direct_payload = json!({
+            "items": [
+                {
+                    "uuid": "direct-u1",
+                    "title": "Direct Search Playlist",
+                    "creator": { "id": 42 },
+                    "type": "USER"
+                }
+            ]
+        });
+        let direct = parse_playlists_from_json(&direct_payload);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].title, "Direct Search Playlist");
     }
 }

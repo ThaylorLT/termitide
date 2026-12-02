@@ -95,7 +95,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             limit,
         } => {
             let client = api::authenticated_client(&config)?;
-            commands::search::run(&client, &query, kind, playlist_filter, limit, json).await?;
+            commands::search::run(&config, &client, &query, kind, playlist_filter, limit, json)
+                .await?;
         }
         Command::Artist { command } => {
             let client = api::authenticated_client(&config)?;
