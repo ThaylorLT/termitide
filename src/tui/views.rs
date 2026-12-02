@@ -117,10 +117,10 @@ pub fn render_search(f: &mut Frame, app: &App, area: Rect) {
 
 pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
     let title = if app.liked_tracks_loading {
-        " ♥ Liked Songs (Loading…) ".to_string()
+        " ♥ Liked Songs (Loading all…) ".to_string()
     } else {
         format!(
-            " ♥ Liked Songs ({}) · [Enter] Play  [P] Play All  [a] +Playlist  [l/d] Unlike  [r] Refresh ",
+            " ♥ Liked Songs ({}) · [Enter] Play  [P] Play All  [PgUp/PgDn] Page  [a] +Playlist  [l/d] Unlike  [r] Refresh ",
             app.liked_tracks.len()
         )
     };
@@ -131,7 +131,7 @@ pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(HEART_PINK));
 
     if !app.is_logged_in() {
-        let p = Paragraph::new("Sign in via Account & Login [6] to view your Liked Songs.")
+        let p = Paragraph::new("Sign in via Account & Login [7] to view your Liked Songs.")
             .style(Style::default().fg(Color::DarkGray))
             .block(block);
         f.render_widget(p, area);
@@ -140,7 +140,7 @@ pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
 
     if app.liked_tracks.is_empty() {
         let msg = if app.liked_tracks_loading {
-            "Fetching your Liked Songs…"
+            "Fetching all of your Liked Songs…"
         } else {
             "No favorite tracks found."
         };
@@ -152,6 +152,7 @@ pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let current_id = app.player.current_track().map(|t| t.track_id);
+    let idx_width = app.liked_tracks.len().to_string().len().max(3);
     let items: Vec<ListItem> = app
         .liked_tracks
         .iter()
@@ -161,7 +162,10 @@ pub fn render_liked_songs(f: &mut Frame, app: &App, area: Rect) {
             let marker = if playing {
                 Span::styled("▶ ", Style::default().fg(Color::Green))
             } else {
-                Span::styled(format!("{:>3}. ", i + 1), Style::default().fg(Color::DarkGray))
+                Span::styled(
+                    format!("{:>width$}. ", i + 1, width = idx_width),
+                    Style::default().fg(Color::DarkGray),
+                )
             };
             ListItem::new(Line::from(vec![
                 marker,
@@ -474,6 +478,50 @@ pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::DarkGray),
         )));
     }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "─── System (PATH & Updates) ───",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    let path_badge = if app.path_configured {
+        Span::styled("IN PATH", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled(
+            "NOT IN PATH",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )
+    };
+    let update_label = if app.update_in_progress {
+        Span::styled(
+            "Checking / Installing…",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(Color::White),
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::styled("Version: ", Style::default().fg(Color::DarkGray)),
+        update_label,
+        Span::raw("   │   "),
+        Span::styled("Global Command: ", Style::default().fg(Color::DarkGray)),
+        path_badge,
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("[p]", Style::default().fg(ACCENT)),
+        Span::raw(if app.path_configured {
+            " Remove from PATH   "
+        } else {
+            " Add to PATH   "
+        }),
+        Span::styled("[U]", Style::default().fg(ACCENT)),
+        Span::raw(" Check & Install Update"),
+    ]));
 
     let p = Paragraph::new(lines)
         .alignment(Alignment::Center)

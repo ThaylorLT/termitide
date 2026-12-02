@@ -91,14 +91,20 @@ pub fn play_tracks(
     start_index: usize,
     shuffle: Option<bool>,
 ) -> Result<Vec<queue::QueueItem>> {
-    let metas = tracks_to_queue_items(tracks);
-    if metas.is_empty() {
+    if tracks.is_empty() {
         bail!("no tracks to play");
     }
+    let clamped_start = start_index.min(tracks.len() - 1);
+    let (slice, effective_start) = if tracks.len() > MAX_QUEUE && clamped_start >= MAX_QUEUE {
+        (&tracks[clamped_start..], 0)
+    } else {
+        (tracks, clamped_start)
+    };
+    let metas = tracks_to_queue_items(slice);
     let mut client = ipc::PlayerClient::connect_or_spawn()?;
     client.load(
         metas.clone(),
-        start_index,
+        effective_start,
         config::quality_to_str(quality).to_string(),
         shuffle,
     )?;

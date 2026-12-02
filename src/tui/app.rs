@@ -2,9 +2,11 @@ use crate::api;
 use crate::auth::{self, StoredAuth};
 use crate::commands::playlist::fresh_etag;
 use crate::config::Config;
+use crate::install;
 use crate::lastfm::{self, LastFmSession};
 use crate::lyrics::{self, LyricsData};
 use crate::output::artists_line;
+use crate::updater;
 use crate::player::{
     self,
     ipc::{self, PlayerClient, PlayerSnapshot},
@@ -133,6 +135,7 @@ pub enum BgEvent {
     DeviceFlowStarted(Result<(String, String, u64), String>),
     DeviceFlowFinished(Result<StoredAuth, String>),
     LastFmSynced(Result<String, String>),
+    UpdateFinished(Result<String, String>),
 }
 
 pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
@@ -158,7 +161,7 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Liked Songs",
-        "View and play your favorite tracks or toggle likes",
+        "View and play all of your favorite tracks or toggle likes",
         Screen::LikedSongs,
     ),
     (
@@ -168,7 +171,7 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Account & Login",
-        "Sign in via TIDAL OAuth2 device flow, manage Last.fm sync or log out",
+        "TIDAL OAuth2 login, Last.fm sync, PATH setup & self-update",
         Screen::Account,
     ),
 ];
@@ -184,11 +187,13 @@ pub struct App {
     pub menu_index: usize,
     pub modal: Option<Modal>,
 
-    // Auth & Last.fm state
+    // Auth, Last.fm & System state
     pub auth: Option<StoredAuth>,
     pub device_login: DeviceLoginState,
     pub lastfm: Option<LastFmSession>,
     pub lastfm_pending: usize,
+    pub path_configured: bool,
+    pub update_in_progress: bool,
 
     // Player & Lyrics state
     pub player: PlayerSnapshot,
@@ -271,6 +276,8 @@ impl App {
             device_login: DeviceLoginState::Idle,
             lastfm: stored_lastfm,
             lastfm_pending,
+            path_configured: false,
+            update_in_progress: false,
             player: initial_player,
             lyrics: LyricsState::Idle,
             lyrics_scroll: 0,
@@ -640,6 +647,13 @@ impl App {
                     Err(e) => self.set_error(format!("Last.fm sync failed: {e}")),
                 }
             }
+            BgEvent::UpdateFinished(res) => {
+                self.update_in_progress = false;
+                match res {
+                    Ok(msg) => self.set_info(msg),
+                    Err(e) => self.set_error(format!("Update failed: {e}")),
+                }
+            }
         }
     }
 
@@ -743,6 +757,9 @@ impl App {
             Screen::Account => {
                 self.lastfm = lastfm::load_session().ok().flatten();
                 self.lastfm_pending = lastfm::pending_count();
+                self.path_configured = install::status()
+                    .map(|s| s.in_current_path || !s.configured_targets.is_empty())
+                    .unwrap_or(false);
             }
             Screen::MainMenu => {}
         }
@@ -1104,6 +1121,22 @@ impl App {
                     self.liked_selected += 1;
                 }
             }
+            KeyCode::PageUp => {
+                self.liked_selected = self.liked_selected.saturating_sub(20);
+            }
+            KeyCode::PageDown => {
+                if !self.liked_tracks.is_empty() {
+                    self.liked_selected = (self.liked_selected + 20).min(self.liked_tracks.len() - 1);
+                }
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.liked_selected = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if !self.liked_tracks.is_empty() {
+                    self.liked_selected = self.liked_tracks.len() - 1;
+                }
+            }
             KeyCode::Enter => {
                 if !self.liked_tracks.is_empty() {
                     self.spawn_play_tracks(self.liked_tracks.clone(), self.liked_selected, true);
@@ -1377,6 +1410,28 @@ impl App {
                         }
                         Err(e) => self.set_error(format!("Could not disconnect Last.fm: {e}")),
                     }
+                }
+            }
+            KeyCode::Char('p') => {
+                let res = if self.path_configured {
+                    install::remove_from_path()
+                } else {
+                    install::add_to_path()
+                };
+                match res {
+                    Ok(msg) => {
+                        self.path_configured = install::status()
+                            .map(|s| s.in_current_path || !s.configured_targets.is_empty())
+                            .unwrap_or(!self.path_configured);
+                        let first_line = msg.lines().next().unwrap_or(&msg).to_string();
+                        self.set_info(first_line);
+                    }
+                    Err(e) => self.set_error(format!("PATH update failed: {e:#}")),
+                }
+            }
+            KeyCode::Char('U') => {
+                if !self.update_in_progress {
+                    self.spawn_self_update();
                 }
             }
             _ => {}
@@ -1862,14 +1917,35 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let res = match api::authenticated_client(&config) {
-                Ok(client) => client
-                    .favorite_tracks(Some(0), Some(100), None, None)
+                Ok(client) => api::fetch_all_favorite_tracks(&client)
                     .await
-                    .map(|p| p.items.into_iter().map(|f| f.item).collect())
                     .map_err(|e| format!("{e:#}")),
                 Err(e) => Err(format!("{e:#}")),
             };
             let _ = tx.send(BgEvent::FavoriteTracksLoaded(res));
+        });
+    }
+
+    fn spawn_self_update(&mut self) {
+        self.update_in_progress = true;
+        self.set_info("Checking GitHub Releases for updates…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = updater::run_update(false, false)
+                .await
+                .map(|outcome| match outcome {
+                    updater::UpdateOutcome::AlreadyUpToDate { current, .. } => {
+                        format!("termitide {current} is already up to date.")
+                    }
+                    updater::UpdateOutcome::Available { latest, .. } => {
+                        format!("Update available: {latest}")
+                    }
+                    updater::UpdateOutcome::Updated { from, to, .. } => {
+                        format!("Updated {from} → {to}! Restart termitide to use it.")
+                    }
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::UpdateFinished(res));
         });
     }
 

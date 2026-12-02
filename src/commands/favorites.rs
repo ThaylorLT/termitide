@@ -4,11 +4,9 @@ use anyhow::{Context, Result};
 use tidalrs::TidalClient;
 
 pub async fn tracks(client: &TidalClient, json: bool) -> Result<()> {
-    let favorites = client
-        .favorite_tracks(Some(0), Some(100), None, None)
+    let items = crate::api::fetch_all_favorite_tracks(client)
         .await
         .context("fetching favorite tracks")?;
-    let items: Vec<_> = favorites.items.into_iter().map(|f| f.item).collect();
     if json {
         return output::print_json(&items);
     }

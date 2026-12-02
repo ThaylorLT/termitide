@@ -107,6 +107,20 @@ pub enum Command {
         #[command(subcommand)]
         command: LastfmCommand,
     },
+    /// Add or remove termitide from your system PATH (Linux & Windows)
+    Path {
+        #[command(subcommand)]
+        command: Option<PathCommand>,
+    },
+    /// Check for updates and install the latest GitHub Release automatically
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already on the same version
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -378,4 +392,14 @@ pub enum RadioCommand {
         #[arg(long)]
         list_only: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum PathCommand {
+    /// Add termitide's directory to your user PATH so it can be run from any folder
+    Add,
+    /// Remove termitide's directory from your user PATH
+    Remove,
+    /// Show whether termitide is currently in PATH
+    Status,
 }

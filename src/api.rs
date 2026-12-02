@@ -80,24 +80,50 @@ pub async fn fetch_favorite_track_ids(
     }
 
     // Fallback: paginate favorite_tracks via tidalrs (handles token refresh automatically).
-    let mut ids = HashSet::new();
+    let tracks = fetch_all_favorite_tracks(client).await?;
+    Ok(tracks.into_iter().map(|t| t.id).collect())
+}
+
+/// Fetch all of the user's Liked Songs by paginating TIDAL's `/favorites/tracks`
+/// endpoint until `offset >= totalNumberOfItems` (instead of stopping at the first
+/// page of ~96-100 tracks).
+pub async fn fetch_all_favorite_tracks(client: &TidalClient) -> Result<Vec<tidalrs::Track>> {
+    const PAGE_SIZE: u32 = 100;
+    const MAX_SAFETY_OFFSET: u32 = 50_000;
+
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
     let mut offset = 0u32;
-    let page_size = 100u32;
+    let mut consecutive_empty = 0u8;
+
     loop {
         let page = client
-            .favorite_tracks(Some(offset), Some(page_size), None, None)
+            .favorite_tracks(Some(offset), Some(PAGE_SIZE), None, None)
             .await
             .context("fetching favorite tracks")?;
-        let count = page.items.len();
+        let raw_count = page.items.len();
         for fav in page.items {
-            ids.insert(fav.item.id);
+            if seen.insert(fav.item.id) {
+                all.push(fav.item);
+            }
         }
-        offset += count as u32;
-        if count == 0 || (offset as usize) >= page.total || offset >= 1000 {
+
+        if raw_count == 0 {
+            consecutive_empty += 1;
+            if consecutive_empty >= 2 {
+                break;
+            }
+        } else {
+            consecutive_empty = 0;
+        }
+
+        offset = offset.saturating_add(PAGE_SIZE);
+        if (offset as usize) >= page.total || offset >= MAX_SAFETY_OFFSET {
             break;
         }
     }
-    Ok(ids)
+
+    Ok(all)
 }
 
 /// Update a playlist's title and/or description via TIDAL's v1 endpoint.

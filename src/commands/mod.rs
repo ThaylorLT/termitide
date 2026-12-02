@@ -7,3 +7,4 @@ pub mod player;
 pub mod playlist;
 pub mod radio;
 pub mod search;
+pub mod system;

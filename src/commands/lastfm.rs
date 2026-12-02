@@ -4,7 +4,7 @@ use comfy_table::{presets::UTF8_FULL_CONDENSED, Table};
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
-use tidalrs::{ResourceType, SearchQuery, TidalClient, Track};
+use tidalrs::{ResourceType, SearchQuery};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -227,24 +227,6 @@ pub async fn recent(limit: u32, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_all_tidal_favorite_tracks(client: &TidalClient) -> Result<Vec<Track>> {
-    let mut all = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let page = client
-            .favorite_tracks(Some(offset), Some(100), None, None)
-            .await
-            .context("fetching TIDAL liked tracks")?;
-        let count = page.items.len();
-        all.extend(page.items.into_iter().map(|f| f.item));
-        if count < 100 || all.len() >= page.total {
-            break;
-        }
-        offset += count as u32;
-    }
-    Ok(all)
-}
-
 #[derive(Debug, Default)]
 pub struct SyncSummary {
     pub scrobbles_flushed: usize,
@@ -287,7 +269,7 @@ pub async fn run_sync(
     let do_pull = pull_loved;
 
     let tidal_client = api::authenticated_client(config)?;
-    let tidal_favorites = fetch_all_tidal_favorite_tracks(&tidal_client).await?;
+    let tidal_favorites = api::fetch_all_favorite_tracks(&tidal_client).await?;
     let lastfm_loved = lastfm::get_loved_tracks(&session, 10)
         .await
         .context("fetching Last.fm loved tracks")?;

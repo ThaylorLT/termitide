@@ -5,16 +5,18 @@ mod commands;
 mod config;
 mod desktop;
 mod error;
+mod install;
 mod lastfm;
 mod lyrics;
 mod output;
 mod player;
 mod tui;
+mod updater;
 
 use clap::Parser;
 use cli::{
-    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand, PlayerCommand,
-    PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
+    AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand, PathCommand,
+    PlayerCommand, PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
 };
 use error::CliError;
 use tui::app::Screen;
@@ -37,6 +39,8 @@ fn init_windows_console() {
 async fn main() {
     #[cfg(windows)]
     init_windows_console();
+
+    updater::cleanup_old_binary();
 
     let cli = Cli::parse();
     if let Err(e) = run(cli).await {
@@ -230,6 +234,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             LastfmCommand::Recent { limit } => commands::lastfm::recent(limit, json).await?,
         },
+        Command::Path { command } => match command.unwrap_or(PathCommand::Add) {
+            PathCommand::Add => commands::system::path_add()?,
+            PathCommand::Remove => commands::system::path_remove()?,
+            PathCommand::Status => commands::system::path_status(json)?,
+        },
+        Command::Update { check, force } => commands::system::update(check, force, json).await?,
     }
     Ok(())
 }

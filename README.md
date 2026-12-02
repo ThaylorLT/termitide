@@ -64,8 +64,9 @@ Download the latest pre-built binary for Linux (`x86_64`) or Windows (`x86_64`) 
 
 ### Linux
 ```sh
-tar -xzf termitide-v0.4.1-linux-x86_64.tar.gz
+tar -xzf termitide-v0.5.0-linux-x86_64.tar.gz
 chmod +x termitide
+./termitide path add        # Optional: add to PATH so you can run `termitide` anywhere
 ./termitide auth login      # OAuth2 device flow (opens your browser)
 ./termitide                 # Launch interactive Main Menu
 ./termitide player window   # Jump straight to the Player Window
@@ -73,8 +74,9 @@ chmod +x termitide
 
 ### Windows (PowerShell / Windows Terminal)
 ```powershell
-Expand-Archive termitide-v0.4.1-windows-x86_64.zip -DestinationPath .\termitide
+Expand-Archive termitide-v0.5.0-windows-x86_64.zip -DestinationPath .\termitide
 cd .\termitide
+.\termitide.exe path add       # Optional: add to User PATH to run `termitide` from any folder
 .\termitide.exe auth login     # OAuth2 device flow (opens your browser)
 .\termitide.exe                # Launch interactive Main Menu
 .\termitide.exe player window  # Jump straight to the Player Window
@@ -130,14 +132,23 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Mixes & Radio | `Tab` / `←` / `→` | Switch between Mixes & Tracks panes |
 | Mixes & Radio | `Enter` / `P` / `z` | Play mix / Play from track / Play shuffled |
 | Mixes & Radio | `r` / `a` / `l` / `R` | Start Track Radio / Queue / Toggle Like / Refresh mixes |
+| Liked Songs | `PgUp` / `PgDn` / `g` / `G` | Fast page / jump to top or bottom of all liked songs |
 | Queue | `Enter` / `z` / `r` | Jump to track / Toggle Shuffle / Start Track Radio |
 | Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
+| Account | `p` / `U` | Add or remove from system PATH / Check & install latest update |
 
 ---
 
 ## CLI Commands
 
 ```sh
+# System PATH & Self-Update
+termitide path add           # Add termitide's folder to your user PATH (Linux & Windows)
+termitide path status        # Check whether termitide is in PATH
+termitide path remove        # Remove termitide's folder from PATH
+termitide update --check     # Check if a newer GitHub Release is available
+termitide update             # Download, verify SHA-256, and update in place
+
 # Authentication (OAuth2 device flow)
 termitide auth login
 termitide auth status
@@ -195,7 +206,7 @@ termitide playlist add <uuid> --track 16025251
 termitide playlist remove <uuid> --track 16025251
 termitide playlist delete <uuid>
 
-# Favorites (Liked Songs)
+# Favorites (Liked Songs — paginated, fetches all tracks)
 termitide favorites tracks | albums | artists
 termitide favorites add --track 16023303
 termitide favorites remove --track 16023303
