@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.2)"
+        description: "Release tag (e.g. v0.5.3)"
         required: true
-        default: "v0.5.2"
+        default: "v0.5.3"
 
 permissions:
   contents: write
@@ -129,10 +129,10 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **Windows Global Media Keys**: Built-in audio daemon now responds directly to hardware Play/Pause, Next, Previous, and Stop media keys on Windows.
-          - **Kill All Background Processes**: Forcefully stop and clean up all background \`termitide\` processes via \`termitide kill\` (\`termitide player kill\`), or press \`Shift+K\` in the TUI Player Window / Account screen.
-          - **Playlist Search Fix**: Fixed TIDAL API errors when filtering search results by User-created or TIDAL-created playlists (clamped API limit to 50, added lenient deserialization for user playlists and endpoint fallback).
-          - **Clean System PATH Installation & Artist Profiles**: \`termitide path add\` installs to \`~/.local/bin/termitide\` (Linux) or \`%LOCALAPPDATA%\\Programs\\termitide\\termitide.exe\` (Windows); browse Artist Profiles with Albums, EPs & Singles, and Top Tracks.
+          - **Persistent TUI Keybindings Rebind Menu**: Customize any of 19 global, playback, and library shortcuts in Main Menu \`[8] Keybindings\` (or \`[k]\` in Account & Login). Saved in \`keybindings.json\` inside your OS config folder so custom binds survive all future \`termitide update\` runs.
+          - **1-Click Last.fm Connection (No User API Key Required)**: Connect your Last.fm account directly from the TUI Account screen (\`[c]\`) or via \`termitide lastfm login\` — no manual Last.fm API key setup needed.
+          - **Windows Global Media Keys & Process Control**: Hardware Play/Pause, Next, Previous, and Stop media keys on Windows, plus \`termitide kill\` (\`Shift+K\` in TUI) to forcefully terminate background processes.
+          - **Playlist Search Filters & Artist Profiles**: Filter search by User-created or TIDAL-created playlists, and browse Artist Profiles with Albums, EPs & Singles, and Top Tracks.
 
           ### Downloads
           | Platform | Archive | Standalone Binary |
