@@ -1,6 +1,6 @@
 use crate::api;
 use crate::output::{artists_line, fmt_duration};
-use crate::tui::app::{App, DeviceLoginState, SearchTab};
+use crate::tui::app::{App, DeviceLoginState, LastFmLoginState, SearchTab};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -616,15 +616,49 @@ pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
             "Last.fm not connected.",
             Style::default().fg(Color::Gray),
         )));
-        lines.push(Line::from(Span::styled(
-            "Run `termitide lastfm login` in your shell to enable scrobbling & loved-track sync.",
-            Style::default().fg(Color::DarkGray),
-        )));
+        lines.push(Line::from(vec![Span::styled(
+            " Press [c] to Connect Last.fm in your browser (no API key needed) ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )]));
+    }
+
+    match &app.lastfm_login {
+        LastFmLoginState::Idle => {}
+        LastFmLoginState::Starting => {
+            lines.push(Line::from(Span::styled(
+                "Requesting Last.fm authorization token…",
+                Style::default().fg(ACCENT),
+            )));
+        }
+        LastFmLoginState::WaitingForBrowser { url } => {
+            lines.push(Line::from(vec![
+                Span::styled("Authorize Last.fm: ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    url.clone(),
+                    Style::default()
+                        .fg(ACCENT)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "Waiting for you to click \"Yes, allow access\" in your browser…",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        LastFmLoginState::Failed(err) => {
+            lines.push(Line::from(Span::styled(
+                format!("Last.fm login failed: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "─── System (PATH & Updates) ───",
+        "─── System (PATH, Keybindings & Updates) ───",
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
@@ -662,10 +696,12 @@ pub fn render_account(f: &mut Frame, app: &App, area: Rect) {
         } else {
             " Add to PATH   "
         }),
+        Span::styled("[k]", Style::default().fg(ACCENT)),
+        Span::raw(" Keybindings   "),
         Span::styled("[U]", Style::default().fg(ACCENT)),
-        Span::raw(" Check & Install Update   "),
+        Span::raw(" Update   "),
         Span::styled("[K]", Style::default().fg(Color::Red)),
-        Span::raw(" Kill Background Processes"),
+        Span::raw(" Kill Background"),
     ]));
 
     let p = Paragraph::new(lines)

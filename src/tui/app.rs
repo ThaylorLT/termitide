@@ -3,6 +3,7 @@ use crate::auth::{self, StoredAuth};
 use crate::commands::playlist::fresh_etag;
 use crate::config::Config;
 use crate::install;
+use crate::keybindings::{BindAction, KeyBind, KeyBindings};
 use crate::lastfm::{self, LastFmSession};
 use crate::lyrics::{self, LyricsData};
 use crate::output::artists_line;
@@ -28,6 +29,7 @@ pub enum Screen {
     LikedSongs,
     Queue,
     Account,
+    Keybindings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,8 +211,18 @@ pub enum BgEvent {
     PlaybackStarted(Result<String, String>),
     DeviceFlowStarted(Result<(String, String, u64), String>),
     DeviceFlowFinished(Result<StoredAuth, String>),
+    LastFmLoginStarted(Result<String, String>),
+    LastFmLoginFinished(Result<LastFmSession, String>),
     LastFmSynced(Result<String, String>),
     UpdateFinished(Result<String, String>),
+}
+
+#[derive(Debug, Clone)]
+pub enum LastFmLoginState {
+    Idle,
+    Starting,
+    WaitingForBrowser { url: String },
+    Failed(String),
 }
 
 pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
@@ -246,8 +258,13 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     ),
     (
         "Account & Login",
-        "TIDAL OAuth2 login, Last.fm sync, PATH setup & self-update",
+        "TIDAL OAuth2 login, 1-click Last.fm connect, PATH setup & self-update",
         Screen::Account,
+    ),
+    (
+        "Keybindings",
+        "Customize & save TUI keybindings (stored in keybindings.json, survives updates)",
+        Screen::Keybindings,
     ),
 ];
 
@@ -262,10 +279,16 @@ pub struct App {
     pub menu_index: usize,
     pub modal: Option<Modal>,
 
+    // Persistent TUI keybindings
+    pub keybinds: KeyBindings,
+    pub keybind_selected: usize,
+    pub keybind_capturing: bool,
+
     // Auth, Last.fm & System state
     pub auth: Option<StoredAuth>,
     pub device_login: DeviceLoginState,
     pub lastfm: Option<LastFmSession>,
+    pub lastfm_login: LastFmLoginState,
     pub lastfm_pending: usize,
     pub path_configured: bool,
     pub update_in_progress: bool,
@@ -346,6 +369,7 @@ impl App {
         let stored_auth = auth::load().ok().flatten();
         let stored_lastfm = lastfm::load_session().ok().flatten();
         let lastfm_pending = lastfm::pending_count();
+        let keybinds = KeyBindings::load();
         PlayerClient::stop_stale_daemon();
         let initial_player = ipc::poll_snapshot();
         let mut app = Self {
@@ -363,12 +387,17 @@ impl App {
                 Screen::LikedSongs => 4,
                 Screen::Queue => 5,
                 Screen::Account => 6,
+                Screen::Keybindings => 7,
                 Screen::MainMenu => 0,
             },
             modal: None,
+            keybinds,
+            keybind_selected: 0,
+            keybind_capturing: false,
             auth: stored_auth,
             device_login: DeviceLoginState::Idle,
             lastfm: stored_lastfm,
+            lastfm_login: LastFmLoginState::Idle,
             lastfm_pending,
             path_configured: false,
             update_in_progress: false,
@@ -851,6 +880,29 @@ impl App {
                     self.set_error(format!("Login error: {e}"));
                 }
             },
+            BgEvent::LastFmLoginStarted(res) => match res {
+                Ok(url) => {
+                    let _ = open::that_detached(&url);
+                    self.lastfm_login = LastFmLoginState::WaitingForBrowser { url };
+                }
+                Err(e) => {
+                    self.lastfm_login = LastFmLoginState::Failed(e.clone());
+                    self.set_error(format!("Last.fm login failed: {e}"));
+                }
+            },
+            BgEvent::LastFmLoginFinished(res) => match res {
+                Ok(session) => {
+                    let user = session.username.clone();
+                    self.lastfm = Some(session);
+                    self.lastfm_login = LastFmLoginState::Idle;
+                    self.lastfm_pending = lastfm::pending_count();
+                    self.set_info(format!("Connected Last.fm as {user}!"));
+                }
+                Err(e) => {
+                    self.lastfm_login = LastFmLoginState::Failed(e.clone());
+                    self.set_error(format!("Last.fm login error: {e}"));
+                }
+            },
             BgEvent::LastFmSynced(res) => {
                 self.lastfm_pending = lastfm::pending_count();
                 match res {
@@ -875,6 +927,12 @@ impl App {
             return;
         }
 
+        // Keybinding capture mode takes highest precedence so any key can be bound.
+        if self.screen == Screen::Keybindings && self.keybind_capturing {
+            self.handle_keybind_capture(key);
+            return;
+        }
+
         // Modal input takes precedence when open.
         if self.modal.is_some() {
             self.handle_modal_key(key);
@@ -887,33 +945,30 @@ impl App {
             return;
         }
 
-        // Global shortcuts available on non-typing screens.
-        match key.code {
-            KeyCode::Char('q') => {
-                if self.screen == Screen::MainMenu {
-                    self.should_quit = true;
-                } else {
-                    self.screen = Screen::MainMenu;
-                }
-                return;
-            }
-            KeyCode::Char('Q') => {
+        // Global shortcuts (driven by persisted `keybindings.json`).
+        if self.keybinds.matches(BindAction::BackOrQuit, key) {
+            if self.screen == Screen::MainMenu {
                 self.should_quit = true;
-                return;
-            }
-            KeyCode::Char('m') if self.screen != Screen::MainMenu => {
+            } else {
                 self.screen = Screen::MainMenu;
-                return;
             }
-            KeyCode::Char('w') if self.screen != Screen::Player => {
-                self.open_screen(Screen::Player);
-                return;
-            }
-            KeyCode::Char(' ') => {
-                self.player_toggle_pause();
-                return;
-            }
-            _ => {}
+            return;
+        }
+        if self.keybinds.matches(BindAction::ForceQuit, key) {
+            self.should_quit = true;
+            return;
+        }
+        if self.screen != Screen::MainMenu && self.keybinds.matches(BindAction::MainMenu, key) {
+            self.screen = Screen::MainMenu;
+            return;
+        }
+        if self.screen != Screen::Player && self.keybinds.matches(BindAction::OpenPlayer, key) {
+            self.open_screen(Screen::Player);
+            return;
+        }
+        if self.keybinds.matches(BindAction::PlayPause, key) {
+            self.player_toggle_pause();
+            return;
         }
 
         match self.screen {
@@ -926,6 +981,7 @@ impl App {
             Screen::LikedSongs => self.handle_liked_key(key),
             Screen::Queue => self.handle_queue_key(key),
             Screen::Account => self.handle_account_key(key),
+            Screen::Keybindings => self.handle_keybindings_key(key),
         }
     }
 
@@ -974,6 +1030,9 @@ impl App {
                     .map(|s| s.exe_installed && (s.in_current_path || !s.configured_targets.is_empty()))
                     .unwrap_or(false);
             }
+            Screen::Keybindings => {
+                self.keybind_capturing = false;
+            }
             Screen::MainMenu => {}
         }
     }
@@ -1005,6 +1064,14 @@ impl App {
 
     fn handle_main_menu_key(&mut self, key: KeyEvent) {
         let len = MAIN_MENU_ITEMS.len();
+        if self.keybinds.matches(BindAction::NextTrack, key) {
+            self.player_next();
+            return;
+        }
+        if self.keybinds.matches(BindAction::PrevTrack, key) {
+            self.player_prev();
+            return;
+        }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.menu_index = (self.menu_index + len - 1) % len;
@@ -1023,61 +1090,171 @@ impl App {
             KeyCode::Char('5') => self.open_screen(Screen::LikedSongs),
             KeyCode::Char('6') => self.open_screen(Screen::Queue),
             KeyCode::Char('7') => self.open_screen(Screen::Account),
-            KeyCode::Char('n') => self.player_next(),
-            KeyCode::Char('p') => self.player_prev(),
+            KeyCode::Char('8') => self.open_screen(Screen::Keybindings),
             KeyCode::Esc => self.should_quit = true,
             _ => {}
         }
     }
 
-    fn handle_player_key(&mut self, key: KeyEvent) {
+    fn handle_keybind_capture(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.keybind_capturing = false;
+            self.set_info("Keybind capture cancelled.");
+            return;
+        }
+        let Some(&action) = BindAction::ALL.get(self.keybind_selected) else {
+            self.keybind_capturing = false;
+            return;
+        };
+        let Some(new_bind) = KeyBind::from_key_event(key) else {
+            self.set_error("That key cannot be bound (Esc and Ctrl+C are reserved).");
+            return;
+        };
+
+        let conflict = self.keybinds.find_conflict(action, &new_bind);
+        let label = new_bind.display_label();
+        self.keybinds.set(action, new_bind);
+        self.keybind_capturing = false;
+
+        match self.keybinds.save() {
+            Ok(()) => {
+                if let Some(other) = conflict {
+                    self.set_info(format!(
+                        "Bound \"{}\" to [{label}] (note: also used by \"{}\") — saved!",
+                        action.label(),
+                        other.label()
+                    ));
+                } else {
+                    self.set_info(format!(
+                        "Bound \"{}\" to [{label}] — saved to keybindings.json!",
+                        action.label()
+                    ));
+                }
+            }
+            Err(e) => self.set_error(format!("Failed to save keybindings: {e:#}")),
+        }
+    }
+
+    fn handle_keybindings_key(&mut self, key: KeyEvent) {
+        let len = BindAction::ALL.len();
         match key.code {
             KeyCode::Esc => self.screen = Screen::MainMenu,
-            KeyCode::Char('n') | KeyCode::Char('>') => self.player_next(),
-            KeyCode::Char('p') | KeyCode::Char('<') => self.player_prev(),
-            KeyCode::Char('z') => self.player_toggle_shuffle(),
-            KeyCode::Char('r') => {
-                if let Some(track) = self.player.current_track().cloned() {
-                    let label = format!("{} — {}", track.title, track.artist);
-                    self.spawn_track_radio(track.track_id, label);
-                } else {
-                    self.set_info("No track is currently playing.");
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.keybind_selected = (self.keybind_selected + len - 1) % len;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.keybind_selected = (self.keybind_selected + 1) % len;
+            }
+            KeyCode::Enter => {
+                self.keybind_capturing = true;
+            }
+            KeyCode::Char('r') | KeyCode::Backspace => {
+                if let Some(&action) = BindAction::ALL.get(self.keybind_selected) {
+                    self.keybinds.reset_one(action);
+                    match self.keybinds.save() {
+                        Ok(()) => self.set_info(format!(
+                            "Reset \"{}\" to default [{}].",
+                            action.label(),
+                            self.keybinds.label(action)
+                        )),
+                        Err(e) => self.set_error(format!("Failed to save keybindings: {e:#}")),
+                    }
                 }
             }
-            KeyCode::Left => {
-                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    -15.0
-                } else {
-                    -5.0
-                };
-                self.player_seek_relative(delta);
-            }
-            KeyCode::Right => {
-                let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    15.0
-                } else {
-                    5.0
-                };
-                self.player_seek_relative(delta);
-            }
-            KeyCode::Char('+') | KeyCode::Char('=') => self.player_adjust_volume(5),
-            KeyCode::Char('-') | KeyCode::Char('_') => self.player_adjust_volume(-5),
-            KeyCode::Char('s') => self.player_stop(),
-            KeyCode::Char('K') => self.player_kill_all(),
-            KeyCode::Char('l') | KeyCode::Char('f') => {
-                if let Some(track) = self.player.current_track().cloned() {
-                    self.spawn_toggle_like(track.track_id);
-                } else {
-                    self.set_info("No track is currently playing.");
+            KeyCode::Char('R') => {
+                self.keybinds.reset_all();
+                match self.keybinds.save() {
+                    Ok(()) => self.set_info("All keybindings reset to defaults and saved."),
+                    Err(e) => self.set_error(format!("Failed to save keybindings: {e:#}")),
                 }
             }
-            KeyCode::Char('a') => {
-                if let Some(track) = self.player.current_track().cloned() {
-                    self.open_add_to_playlist_picker(track.track_id, track.title);
-                } else {
-                    self.set_info("No track is currently playing.");
-                }
+            _ => {}
+        }
+    }
+
+    fn handle_player_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.screen = Screen::MainMenu;
+            return;
+        }
+        if self.keybinds.matches(BindAction::NextTrack, key) || key.code == KeyCode::Char('>') {
+            self.player_next();
+            return;
+        }
+        if self.keybinds.matches(BindAction::PrevTrack, key) || key.code == KeyCode::Char('<') {
+            self.player_prev();
+            return;
+        }
+        if self.keybinds.matches(BindAction::ToggleShuffle, key) {
+            self.player_toggle_shuffle();
+            return;
+        }
+        if self.keybinds.matches(BindAction::TrackRadio, key) {
+            if let Some(track) = self.player.current_track().cloned() {
+                let label = format!("{} — {}", track.title, track.artist);
+                self.spawn_track_radio(track.track_id, label);
+            } else {
+                self.set_info("No track is currently playing.");
             }
+            return;
+        }
+        if self.keybinds.matches(BindAction::SeekBack, key) {
+            let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                -15.0
+            } else {
+                -5.0
+            };
+            self.player_seek_relative(delta);
+            return;
+        }
+        if self.keybinds.matches(BindAction::SeekForward, key) {
+            let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                15.0
+            } else {
+                5.0
+            };
+            self.player_seek_relative(delta);
+            return;
+        }
+        if self.keybinds.matches(BindAction::VolumeUp, key) || key.code == KeyCode::Char('=') {
+            self.player_adjust_volume(5);
+            return;
+        }
+        if self.keybinds.matches(BindAction::VolumeDown, key) || key.code == KeyCode::Char('_') {
+            self.player_adjust_volume(-5);
+            return;
+        }
+        if self.keybinds.matches(BindAction::StopPlayer, key) {
+            self.player_stop();
+            return;
+        }
+        if self.keybinds.matches(BindAction::KillAll, key) {
+            self.player_kill_all();
+            return;
+        }
+        if self.keybinds.matches(BindAction::ToggleLike, key) || key.code == KeyCode::Char('f') {
+            if let Some(track) = self.player.current_track().cloned() {
+                self.spawn_toggle_like(track.track_id);
+            } else {
+                self.set_info("No track is currently playing.");
+            }
+            return;
+        }
+        if self.keybinds.matches(BindAction::AddToPlaylist, key) {
+            if let Some(track) = self.player.current_track().cloned() {
+                self.open_add_to_playlist_picker(track.track_id, track.title);
+            } else {
+                self.set_info("No track is currently playing.");
+            }
+            return;
+        }
+        if self.keybinds.matches(BindAction::LyricsAutoFollow, key) {
+            self.lyrics_auto_scroll = true;
+            self.set_info("Synced lyrics auto-follow enabled.");
+            return;
+        }
+
+        match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.lyrics_auto_scroll = false;
                 self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
@@ -1085,10 +1262,6 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.lyrics_auto_scroll = false;
                 self.lyrics_scroll = self.lyrics_scroll.saturating_add(1);
-            }
-            KeyCode::Char('c') => {
-                self.lyrics_auto_scroll = true;
-                self.set_info("Synced lyrics auto-follow enabled.");
             }
             KeyCode::Char('R') => {
                 self.lyrics = LyricsState::Idle;
@@ -2033,11 +2206,19 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('c') => {
+                if matches!(
+                    self.lastfm_login,
+                    LastFmLoginState::Idle | LastFmLoginState::Failed(_)
+                ) {
+                    self.spawn_lastfm_login();
+                }
+            }
             KeyCode::Char('y') => {
                 if self.lastfm.is_some() {
                     self.spawn_lastfm_sync();
                 } else {
-                    self.set_error("Last.fm not connected — run `termitide lastfm login`.");
+                    self.set_error("Last.fm not connected — press [c] to connect in your browser.");
                 }
             }
             KeyCode::Char('u') => {
@@ -2076,6 +2257,7 @@ impl App {
                     self.spawn_self_update();
                 }
             }
+            KeyCode::Char('k') => self.open_screen(Screen::Keybindings),
             KeyCode::Char('K') => self.player_kill_all(),
             _ => {}
         }
@@ -2957,6 +3139,67 @@ impl App {
                 now_liked,
                 result,
             });
+        });
+    }
+
+    fn spawn_lastfm_login(&mut self) {
+        self.lastfm_login = LastFmLoginState::Starting;
+        self.set_info("Opening Last.fm authorization in your browser…");
+        let api_key = self.config.lastfm_api_key();
+        let api_secret = self.config.lastfm_api_secret();
+        let previous = self.lastfm.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let token = match lastfm::get_auth_token(&api_key, &api_secret).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = tx.send(BgEvent::LastFmLoginStarted(Err(format!("{e:#}"))));
+                    return;
+                }
+            };
+            let url = lastfm::auth_url(&api_key, &token);
+            let _ = tx.send(BgEvent::LastFmLoginStarted(Ok(url)));
+
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let (username, session_key) = loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match lastfm::get_session(&api_key, &api_secret, &token).await {
+                    Ok(lastfm::SessionAuthResult::Authorized {
+                        username,
+                        session_key,
+                    }) => break (username, session_key),
+                    Ok(lastfm::SessionAuthResult::Pending) => {
+                        if Instant::now() >= deadline {
+                            let _ = tx.send(BgEvent::LastFmLoginFinished(Err(
+                                "Last.fm authorization timed out; press [c] to try again."
+                                    .to_string(),
+                            )));
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::LastFmLoginFinished(Err(format!("{e:#}"))));
+                        return;
+                    }
+                }
+            };
+
+            let session = LastFmSession {
+                username,
+                session_key,
+                api_key,
+                api_secret,
+                enabled: previous.as_ref().map(|p| p.enabled).unwrap_or(true),
+                sync_loved: previous.as_ref().map(|p| p.sync_loved).unwrap_or(true),
+            };
+            match lastfm::save_session(&session) {
+                Ok(()) => {
+                    let _ = tx.send(BgEvent::LastFmLoginFinished(Ok(session)));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::LastFmLoginFinished(Err(format!("{e:#}"))));
+                }
+            }
         });
     }
 

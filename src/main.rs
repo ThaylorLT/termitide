@@ -6,6 +6,7 @@ mod config;
 mod desktop;
 mod error;
 mod install;
+mod keybindings;
 mod lastfm;
 mod lyrics;
 mod output;

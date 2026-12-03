@@ -1,6 +1,7 @@
+use crate::keybindings::BindAction;
 use crate::output::{artists_line, fmt_duration};
 use crate::tui::app::{App, Modal, Screen, MAIN_MENU_ITEMS};
-use crate::tui::{artist_view, mix_view, player_view, playlist_view, views};
+use crate::tui::{artist_view, keybinds_view, mix_view, player_view, playlist_view, views};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -42,6 +43,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Screen::LikedSongs => views::render_liked_songs(f, app, chunks[1]),
         Screen::Queue => views::render_queue(f, app, chunks[1]),
         Screen::Account => views::render_account(f, app, chunks[1]),
+        Screen::Keybindings => keybinds_view::render(f, app, chunks[1]),
     }
 
     if show_mini_player {
@@ -67,6 +69,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         Screen::LikedSongs => "Main Menu › Liked Songs",
         Screen::Queue => "Main Menu › Queue",
         Screen::Account => "Main Menu › Account & Login",
+        Screen::Keybindings => "Main Menu › Keybindings",
     };
 
     let user_badge = match &app.auth {
@@ -124,7 +127,10 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Use ↑/↓ (or 1-7) and Enter to open a screen · Press [w] anytime for the Player Window",
+            format!(
+                "Use ↑/↓ (or 1-8) and Enter to open a screen · Press [{}] anytime for the Player Window",
+                app.keybinds.label(BindAction::OpenPlayer)
+            ),
             Style::default().fg(Color::Gray),
         )),
     ])
@@ -147,7 +153,8 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
                 3 => "⌕",
                 4 => "♥",
                 5 => "≡",
-                _ => "⚙",
+                6 => "⚙",
+                _ => "⌨",
             };
             let title_style = if i == 4 {
                 Style::default()
@@ -280,14 +287,38 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    let kb = &app.keybinds;
     let text = match app.screen {
-        Screen::MainMenu => {
-            " [↑/↓] Navigate  [Enter / 1-7] Open  [w] Player Window  [Space] Play/Pause  [q] Quit"
-        }
-        Screen::Player => {
-            " [Esc/m] Menu  [Space] Play  [n/p] Skip  [z] Shuffle  [r] Radio  [←/→] Seek  [+/-] Vol  [l] Like  [a] +List  [Q] Quit"
-        }
-        _ => " [Esc/m] Main Menu  [w] Player Window  [Space] Play/Pause  [q] Back  [Q] Quit",
+        Screen::MainMenu => format!(
+            " [↑/↓] Navigate  [Enter / 1-8] Open  [{}] Player Window  [{}] Play/Pause  [{}] Quit",
+            kb.label(BindAction::OpenPlayer),
+            kb.label(BindAction::PlayPause),
+            kb.label(BindAction::BackOrQuit),
+        ),
+        Screen::Player => format!(
+            " [Esc/{}] Menu  [{}] Play  [{}/{}] Skip  [{}] Shuffle  [{}] Radio  [{}/{}] Seek  [{}/{}] Vol  [{}] Like  [{}] +List  [{}] Quit",
+            kb.label(BindAction::MainMenu),
+            kb.label(BindAction::PlayPause),
+            kb.label(BindAction::NextTrack),
+            kb.label(BindAction::PrevTrack),
+            kb.label(BindAction::ToggleShuffle),
+            kb.label(BindAction::TrackRadio),
+            kb.label(BindAction::SeekBack),
+            kb.label(BindAction::SeekForward),
+            kb.label(BindAction::VolumeUp),
+            kb.label(BindAction::VolumeDown),
+            kb.label(BindAction::ToggleLike),
+            kb.label(BindAction::AddToPlaylist),
+            kb.label(BindAction::ForceQuit),
+        ),
+        _ => format!(
+            " [Esc/{}] Main Menu  [{}] Player Window  [{}] Play/Pause  [{}] Back  [{}] Quit",
+            kb.label(BindAction::MainMenu),
+            kb.label(BindAction::OpenPlayer),
+            kb.label(BindAction::PlayPause),
+            kb.label(BindAction::BackOrQuit),
+            kb.label(BindAction::ForceQuit),
+        ),
     };
 
     f.render_widget(
@@ -901,6 +932,27 @@ mod tests {
         let eps_screen = render_to_string(&app, 120, 32);
         assert!(eps_screen.contains("Windowlicker"));
         assert!(eps_screen.contains("[EP]"));
+    }
+
+    #[tokio::test]
+    async fn keybindings_screen_renders_actions_and_capture_popup() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Keybindings,
+            tx,
+        );
+        let screen = render_to_string(&app, 120, 32);
+        assert!(screen.contains("Keybindings"));
+        assert!(screen.contains("Play / Pause"));
+        assert!(screen.contains("keybindings.json"));
+
+        app.keybind_capturing = true;
+        let capture_screen = render_to_string(&app, 120, 32);
+        assert!(capture_screen.contains("Rebind Key"));
+        assert!(capture_screen.contains("Press any key for"));
     }
 }
 

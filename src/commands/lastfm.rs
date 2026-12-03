@@ -2,7 +2,6 @@ use crate::{api, config::Config, lastfm, output};
 use anyhow::{bail, Context, Result};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Table};
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 use tidalrs::{ResourceType, SearchQuery};
 
@@ -11,7 +10,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn require_session() -> Result<lastfm::LastFmSession> {
     lastfm::load_session()?.context(
-        "Last.fm is not connected. Run `termitide lastfm login` to connect your account.",
+        "Last.fm is not connected. Run `termitide lastfm login` or connect in Account & Login.",
     )
 }
 
@@ -19,54 +18,16 @@ fn resolve_credentials(
     config: &Config,
     cli_key: Option<String>,
     cli_secret: Option<String>,
-) -> Result<(String, String)> {
-    let existing = lastfm::load_session().ok().flatten();
-
-    let mut api_key = cli_key
+) -> (String, String) {
+    let api_key = cli_key
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| config.lastfm_api_key())
-        .or_else(|| existing.as_ref().map(|s| s.api_key.clone()));
+        .unwrap_or_else(|| config.lastfm_api_key());
 
-    let mut api_secret = cli_secret
+    let api_secret = cli_secret
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| config.lastfm_api_secret())
-        .or_else(|| existing.as_ref().map(|s| s.api_secret.clone()));
+        .unwrap_or_else(|| config.lastfm_api_secret());
 
-    if (api_key.is_none() || api_secret.is_none()) && io::stdin().is_terminal() {
-        eprintln!(
-            "Create a free Last.fm API application at https://www.last.fm/api/account/create"
-        );
-        if api_key.is_none() {
-            eprint!("Last.fm API Key: ");
-            io::stderr().flush()?;
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let trimmed = input.trim().to_string();
-            if !trimmed.is_empty() {
-                api_key = Some(trimmed);
-            }
-        }
-        if api_secret.is_none() {
-            eprint!("Last.fm Shared Secret: ");
-            io::stderr().flush()?;
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let trimmed = input.trim().to_string();
-            if !trimmed.is_empty() {
-                api_secret = Some(trimmed);
-            }
-        }
-    }
-
-    match (api_key, api_secret) {
-        (Some(k), Some(s)) => Ok((k, s)),
-        _ => bail!(
-            "Last.fm API key and shared secret are required.\n\
-             Create a free API account at https://www.last.fm/api/account/create, then pass:\n\
-             `termitide lastfm login --api-key <KEY> --api-secret <SECRET>`\n\
-             or set LASTFM_API_KEY and LASTFM_API_SECRET environment variables."
-        ),
-    }
+    (api_key, api_secret)
 }
 
 pub async fn login(
@@ -74,7 +35,7 @@ pub async fn login(
     cli_key: Option<String>,
     cli_secret: Option<String>,
 ) -> Result<()> {
-    let (api_key, api_secret) = resolve_credentials(config, cli_key, cli_secret)?;
+    let (api_key, api_secret) = resolve_credentials(config, cli_key, cli_secret);
     let token = lastfm::get_auth_token(&api_key, &api_secret)
         .await
         .context("requesting Last.fm authorization token")?;

@@ -138,8 +138,9 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Artist Profile | `Tab` / `←` / `→`, `P`, `z`, `R` | Switch Releases/Tracks panes / Play release / Shuffle / Artist Radio |
 | Liked Songs | `PgUp` / `PgDn` / `g` / `G` | Fast page / jump to top or bottom of all liked songs |
 | Queue | `Enter` / `z` / `r` | Jump to track / Toggle Shuffle / Start Track Radio |
-| Account | `s` / `v` / `y` / `u` | Toggle Last.fm scrobbling / Toggle loved sync / Sync now / Disconnect Last.fm |
-| Account | `p` / `U` / `Shift+K` | Install or remove from system PATH / Check & install update / Kill all background processes |
+| Account | `c` / `s` / `v` / `y` / `u` | Connect Last.fm (1-click) / Toggle scrobbling / Loved sync / Sync now / Disconnect |
+| Account | `p` / `k` / `U` / `Shift+K` | PATH install / Keybindings / Self-update / Kill all background processes |
+| Keybindings | `Enter` / `r` / `Shift+R` | Rebind selected action / Reset selected / Reset all (saved in `keybindings.json`, persists across updates) |
 
 ---
 
@@ -159,9 +160,8 @@ termitide auth login
 termitide auth status
 termitide auth logout
 
-# Last.fm Scrobbling & Sync
-# (Create a free API key at https://www.last.fm/api/account/create)
-termitide lastfm login --api-key <KEY> --api-secret <SECRET>
+# Last.fm Scrobbling & Sync (works out of the box — no API key setup required)
+termitide lastfm login
 termitide lastfm status
 termitide lastfm enable | disable
 termitide lastfm love-sync on | off

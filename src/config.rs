@@ -7,6 +7,11 @@ use std::path::PathBuf;
 const DEFAULT_CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
 const DEFAULT_CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
 
+// Built-in Last.fm application credentials for termitide scrobbling;
+// override via LASTFM_API_KEY / LASTFM_API_SECRET env vars, config.json, or CLI flags.
+const DEFAULT_LASTFM_API_KEY: &str = "eb1140b82474e8c3681bbd26a1b8d686";
+const DEFAULT_LASTFM_API_SECRET: &str = "e19b9cde9cc0592d99c89905b4efa195";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -31,6 +36,10 @@ pub fn tokens_path() -> Result<PathBuf> {
 
 pub fn config_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.json"))
+}
+
+pub fn keybindings_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("keybindings.json"))
 }
 
 pub fn lastfm_session_path() -> Result<PathBuf> {
@@ -87,14 +96,15 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_CLIENT_SECRET.to_string())
     }
 
-    pub fn lastfm_api_key(&self) -> Option<String> {
+    pub fn lastfm_api_key(&self) -> String {
         std::env::var("LASTFM_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| self.lastfm_api_key.clone().filter(|v| !v.trim().is_empty()))
+            .unwrap_or_else(|| DEFAULT_LASTFM_API_KEY.to_string())
     }
 
-    pub fn lastfm_api_secret(&self) -> Option<String> {
+    pub fn lastfm_api_secret(&self) -> String {
         std::env::var("LASTFM_API_SECRET")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -103,6 +113,7 @@ impl Config {
                     .clone()
                     .filter(|v| !v.trim().is_empty())
             })
+            .unwrap_or_else(|| DEFAULT_LASTFM_API_SECRET.to_string())
     }
 
     pub fn quality(&self, cli_override: Option<crate::cli::Quality>) -> tidalrs::AudioQuality {
