@@ -92,21 +92,25 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             ]),
         ];
 
-        if info.all_ips.len() > 1 {
-            let idx = info
-                .all_ips
-                .iter()
-                .position(|ip| ip == &info.lan_ip)
-                .map(|i| i + 1)
-                .unwrap_or(1);
-            info_lines.push(Line::from(vec![
-                Span::styled("LAN Interface: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{idx}/{} — press [i] to switch IP", info.all_ips.len()),
-                    Style::default().fg(Color::Yellow),
-                ),
-            ]));
-        }
+        let idx = info
+            .interfaces
+            .iter()
+            .position(|i| i.ip == info.lan_ip)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        let device_label = if info.interfaces.len() > 1 {
+            format!(
+                "{} ({idx}/{} — press [i] to switch)",
+                info.interface_name,
+                info.interfaces.len()
+            )
+        } else {
+            info.interface_name.clone()
+        };
+        info_lines.push(Line::from(vec![
+            Span::styled("Network Device: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(device_label, Style::default().fg(Color::Yellow)),
+        ]));
 
         info_lines.push(Line::from(""));
         match info.firewall {

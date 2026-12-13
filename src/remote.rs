@@ -34,11 +34,18 @@ pub enum FirewallStatus {
     NotApplicable,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanInterface {
+    pub name: String,
+    pub ip: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteServerInfo {
     pub url: String,
     pub lan_ip: String,
-    pub all_ips: Vec<String>,
+    pub interface_name: String,
+    pub interfaces: Vec<LanInterface>,
     pub port: u16,
     pub token: String,
     pub pid: Option<u32>,
@@ -47,14 +54,15 @@ pub struct RemoteServerInfo {
 }
 
 impl RemoteServerInfo {
-    /// Rebuild URL and QR code for another detected LAN IP (when the host has multiple NICs/VPNs).
-    pub fn with_ip(&self, ip: &str) -> Result<Self> {
-        let url = build_remote_url(ip, self.port, &self.token);
+    /// Rebuild URL and QR code for another detected network interface (e.g. Ethernet vs Wi-Fi vs VPN).
+    pub fn with_interface(&self, iface: &LanInterface) -> Result<Self> {
+        let url = build_remote_url(&iface.ip, self.port, &self.token);
         let qr_lines = render_qr_lines(&url)?;
         Ok(Self {
             url,
-            lan_ip: ip.to_string(),
-            all_ips: self.all_ips.clone(),
+            lan_ip: iface.ip.clone(),
+            interface_name: iface.name.clone(),
+            interfaces: self.interfaces.clone(),
             port: self.port,
             token: self.token.clone(),
             pid: self.pid,
@@ -71,7 +79,9 @@ struct RemoteStateFile {
     port: u16,
     lan_ip: String,
     #[serde(default)]
-    all_ips: Vec<String>,
+    interface_name: String,
+    #[serde(default)]
+    interfaces: Vec<LanInterface>,
     #[serde(default)]
     token: String,
     url: String,
@@ -223,11 +233,36 @@ fn lan_ip_priority(ip: Ipv4Addr, adapter_name: &str) -> u8 {
     6
 }
 
-/// Parse Windows `ipconfig` output into prioritized LAN IPv4 addresses.
 #[cfg(any(windows, test))]
-pub fn parse_ipconfig_ipv4(output: &str) -> Vec<String> {
+fn clean_adapter_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(':').trim();
+    for prefix in [
+        "Wireless LAN adapter ",
+        "Ethernet adapter ",
+        "Unknown adapter ",
+        "Adaptador de Rede sem Fio ",
+        "Adaptador Ethernet ",
+        "Adaptador desconhecido ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        "LAN".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse Windows `ipconfig` output into prioritized LAN interfaces (adapter name + IPv4).
+#[cfg(any(windows, test))]
+pub fn parse_ipconfig_ipv4(output: &str) -> Vec<LanInterface> {
     let mut current_adapter = String::new();
-    let mut ranked: Vec<(u8, String)> = Vec::new();
+    let mut ranked: Vec<(u8, LanInterface)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for line in output.lines() {
@@ -237,7 +272,7 @@ pub fn parse_ipconfig_ipv4(output: &str) -> Vec<String> {
         }
         // Adapter headers in ipconfig have no leading whitespace and end with ':'.
         if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
-            current_adapter = trimmed.trim_end_matches(':').to_string();
+            current_adapter = clean_adapter_name(trimmed);
             continue;
         }
         // Look for IPv4 lines (locale-independent: contains "IPv4" or "IP Address" and ": a.b.c.d").
@@ -253,7 +288,17 @@ pub fn parse_ipconfig_ipv4(output: &str) -> Vec<String> {
                 if let Ok(ip) = candidate.parse::<Ipv4Addr>() {
                     if is_usable_lan_ipv4(ip) && seen.insert(ip.to_string()) {
                         let prio = lan_ip_priority(ip, &current_adapter);
-                        ranked.push((prio, ip.to_string()));
+                        ranked.push((
+                            prio,
+                            LanInterface {
+                                name: if current_adapter.is_empty() {
+                                    "LAN".to_string()
+                                } else {
+                                    current_adapter.clone()
+                                },
+                                ip: ip.to_string(),
+                            },
+                        ));
                     }
                 }
             }
@@ -261,13 +306,13 @@ pub fn parse_ipconfig_ipv4(output: &str) -> Vec<String> {
     }
 
     ranked.sort_by_key(|(p, _)| *p);
-    ranked.into_iter().map(|(_, ip)| ip).collect()
+    ranked.into_iter().map(|(_, iface)| iface).collect()
 }
 
-/// Parse Linux `ip -4 -o addr show scope global` output into prioritized LAN IPv4 addresses.
+/// Parse Linux `ip -4 -o addr show scope global` output into prioritized LAN interfaces.
 #[cfg(any(unix, test))]
-pub fn parse_linux_ip_addr(output: &str) -> Vec<String> {
-    let mut ranked: Vec<(u8, String)> = Vec::new();
+pub fn parse_linux_ip_addr(output: &str) -> Vec<LanInterface> {
+    let mut ranked: Vec<(u8, LanInterface)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for line in output.lines() {
@@ -283,7 +328,13 @@ pub fn parse_linux_ip_addr(output: &str) -> Vec<String> {
                 if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                     if is_usable_lan_ipv4(ip) && seen.insert(ip.to_string()) {
                         let prio = lan_ip_priority(ip, iface);
-                        ranked.push((prio, ip.to_string()));
+                        ranked.push((
+                            prio,
+                            LanInterface {
+                                name: iface.to_string(),
+                                ip: ip.to_string(),
+                            },
+                        ));
                     }
                 }
             }
@@ -291,7 +342,7 @@ pub fn parse_linux_ip_addr(output: &str) -> Vec<String> {
     }
 
     ranked.sort_by_key(|(p, _)| *p);
-    ranked.into_iter().map(|(_, ip)| ip).collect()
+    ranked.into_iter().map(|(_, iface)| iface).collect()
 }
 
 fn udp_fallback_lan_ip() -> Option<String> {
@@ -305,10 +356,10 @@ fn udp_fallback_lan_ip() -> Option<String> {
     }
 }
 
-/// Detect all usable LAN IPv4 addresses on this machine, prioritized with physical Wi-Fi/Ethernet
-/// LAN addresses first and VPN/WSL/Hyper-V/Docker virtual adapters last.
-pub fn detect_all_lan_ips() -> Vec<String> {
-    let mut ips: Vec<String> = Vec::new();
+/// Detect all usable LAN IPv4 interfaces (name + IP) on this machine, prioritized with physical
+/// Wi-Fi/Ethernet LAN addresses first and VPN/WSL/Hyper-V/Docker virtual adapters last.
+pub fn detect_all_lan_interfaces() -> Vec<LanInterface> {
+    let mut ifaces: Vec<LanInterface> = Vec::new();
 
     #[cfg(windows)]
     {
@@ -320,7 +371,7 @@ pub fn detect_all_lan_ips() -> Vec<String> {
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
-            ips = parse_ipconfig_ipv4(&text);
+            ifaces = parse_ipconfig_ipv4(&text);
         }
     }
 
@@ -332,20 +383,26 @@ pub fn detect_all_lan_ips() -> Vec<String> {
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
-            ips = parse_linux_ip_addr(&text);
+            ifaces = parse_linux_ip_addr(&text);
         }
     }
 
     if let Some(udp_ip) = udp_fallback_lan_ip() {
-        if !ips.contains(&udp_ip) {
-            ips.push(udp_ip);
+        if !ifaces.iter().any(|i| i.ip == udp_ip) {
+            ifaces.push(LanInterface {
+                name: "Default".to_string(),
+                ip: udp_ip,
+            });
         }
     }
 
-    if ips.is_empty() {
-        ips.push("127.0.0.1".to_string());
+    if ifaces.is_empty() {
+        ifaces.push(LanInterface {
+            name: "Loopback".to_string(),
+            ip: "127.0.0.1".to_string(),
+        });
     }
-    ips
+    ifaces
 }
 
 // ============================================================================
@@ -461,37 +518,52 @@ pub fn allow_firewall(port: u16) -> Result<String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        // First try directly (succeeds if already running as Administrator).
-        let direct = ProcessCommand::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={FIREWALL_RULE_NAME}"),
-                "dir=in",
-                "action=allow",
-                "protocol=TCP",
-                &format!("localport={port}"),
-                "profile=private,domain,public",
-            ])
+        let exe_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_default();
+        let exe_escaped = exe_path.replace('\'', "''");
+        let app_rule = format!("{FIREWALL_RULE_NAME} (App)");
+
+        // PowerShell script that:
+        // 1. Removes any Windows-auto-created inbound BLOCK rules for termitide.exe (Block always overrides Allow!)
+        // 2. Recreates an inbound TCP port allow rule for all profiles (Private, Domain, Public)
+        // 3. Adds an inbound program allow rule for termitide.exe
+        let inner_script = format!(
+            "Get-NetFirewallApplicationFilter -Program '*termitide*' -ErrorAction SilentlyContinue | \
+             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' }} | \
+             Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
+             netsh advfirewall firewall delete rule name=\"{FIREWALL_RULE_NAME}\" | Out-Null; \
+             netsh advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP localport={port} profile=any enable=yes | Out-Null; \
+             if ('{exe_escaped}' -ne '') {{ \
+               netsh advfirewall firewall delete rule name=\"{app_rule}\" | Out-Null; \
+               netsh advfirewall firewall add rule name=\"{app_rule}\" dir=in action=allow program=\"{exe_escaped}\" profile=any enable=yes | Out-Null; \
+             }}"
+        );
+
+        // Try directly first (succeeds if already elevated as Administrator).
+        let direct = ProcessCommand::new("powershell")
+            .args(["-NoProfile", "-Command", &inner_script])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .output();
 
-        if direct.as_ref().is_ok_and(|o| o.status.success()) {
+        if direct.as_ref().is_ok_and(|o| o.status.success())
+            && check_firewall(port) == FirewallStatus::Allowed
+        {
             return Ok(format!(
-                "Windows Firewall rule '{FIREWALL_RULE_NAME}' added for TCP port {port}."
+                "Windows Firewall updated: cleared any Block rules and allowed TCP port {port} + termitide.exe."
             ));
         }
 
-        // Not elevated: launch elevated `netsh` via PowerShell UAC prompt.
-        let ps = format!(
-            "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList \
-             'advfirewall','firewall','add','rule','name=\"{FIREWALL_RULE_NAME}\"','dir=in','action=allow','protocol=TCP','localport={port}','profile=private,domain,public'"
+        // Not elevated: launch elevated PowerShell via UAC prompt.
+        let escaped_for_outer = inner_script.replace('"', "\\\"");
+        let outer = format!(
+            "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"{escaped_for_outer}\""
         );
         let status = ProcessCommand::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
+            .args(["-NoProfile", "-Command", &outer])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .status()
@@ -499,11 +571,11 @@ pub fn allow_firewall(port: u16) -> Result<String> {
 
         if status.success() && check_firewall(port) == FirewallStatus::Allowed {
             Ok(format!(
-                "Windows Firewall rule '{FIREWALL_RULE_NAME}' added for TCP port {port}."
+                "Windows Firewall updated: cleared any Block rules and allowed TCP port {port} + termitide.exe."
             ))
         } else {
             bail!(
-                "Firewall rule was not added (UAC cancelled or failed). Run in an Admin terminal:\n  netsh advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP localport={port} profile=private,domain,public"
+                "Firewall rule was not added (UAC cancelled or failed). Run in an Admin PowerShell:\n  netsh advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP localport={port} profile=any"
             );
         }
     }
@@ -647,6 +719,34 @@ pub async fn start_background(
     start_background_with_host(config, quality, bind, port, None, no_auth).await
 }
 
+fn select_interface(
+    interfaces: &[LanInterface],
+    bind: &str,
+    host_override: Option<&str>,
+) -> (String, String) {
+    if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
+        let ip = h.trim();
+        let name = interfaces
+            .iter()
+            .find(|i| i.ip == ip)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "Custom".to_string());
+        return (name, ip.to_string());
+    }
+    if bind != "0.0.0.0" && bind != "::" {
+        let name = interfaces
+            .iter()
+            .find(|i| i.ip == bind)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "Custom".to_string());
+        return (name, bind.to_string());
+    }
+    if let Some(first) = interfaces.first() {
+        return (first.name.clone(), first.ip.clone());
+    }
+    ("Loopback".to_string(), "127.0.0.1".to_string())
+}
+
 pub async fn start_background_with_host(
     config: Config,
     quality: AudioQuality,
@@ -659,17 +759,8 @@ pub async fn start_background_with_host(
         .await
         .with_context(|| format!("binding Phone Remote server on {bind}:{port}"))?;
     let actual_port = listener.local_addr()?.port();
-    let all_ips = detect_all_lan_ips();
-    let lan_ip = if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
-        h.trim().to_string()
-    } else if bind != "0.0.0.0" && bind != "::" {
-        bind.to_string()
-    } else {
-        all_ips
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    };
+    let interfaces = detect_all_lan_interfaces();
+    let (interface_name, lan_ip) = select_interface(&interfaces, bind, host_override);
 
     let token = if no_auth {
         String::new()
@@ -726,7 +817,8 @@ pub async fn start_background_with_host(
         info: RemoteServerInfo {
             url,
             lan_ip,
-            all_ips,
+            interface_name,
+            interfaces,
             port: actual_port,
             token,
             pid: Some(std::process::id()),
@@ -766,17 +858,27 @@ pub async fn get_running_daemon() -> Option<RemoteServerInfo> {
         cleanup_state_file();
         return None;
     }
-    let all_ips = if st.all_ips.is_empty() {
-        detect_all_lan_ips()
+    let interfaces = if st.interfaces.is_empty() {
+        detect_all_lan_interfaces()
     } else {
-        st.all_ips
+        st.interfaces
+    };
+    let interface_name = if st.interface_name.is_empty() {
+        interfaces
+            .iter()
+            .find(|i| i.ip == st.lan_ip)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "LAN".to_string())
+    } else {
+        st.interface_name
     };
     let qr_lines = render_qr_lines(&st.url).ok()?;
     let firewall = check_firewall(st.port);
     Some(RemoteServerInfo {
         url: st.url,
         lan_ip: st.lan_ip,
-        all_ips,
+        interface_name,
+        interfaces,
         port: st.port,
         token: st.token,
         pid: Some(st.pid),
@@ -913,17 +1015,8 @@ pub async fn run_daemon_forever(
         .await
         .with_context(|| format!("binding Phone Remote daemon on {bind}:{port}"))?;
     let actual_port = listener.local_addr()?.port();
-    let all_ips = detect_all_lan_ips();
-    let lan_ip = if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
-        h.trim().to_string()
-    } else if bind != "0.0.0.0" && bind != "::" {
-        bind.to_string()
-    } else {
-        all_ips
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    };
+    let interfaces = detect_all_lan_interfaces();
+    let (interface_name, lan_ip) = select_interface(&interfaces, bind, host_override);
     let token = if no_auth {
         String::new()
     } else {
@@ -936,7 +1029,8 @@ pub async fn run_daemon_forever(
         bind: bind.to_string(),
         port: actual_port,
         lan_ip,
-        all_ips,
+        interface_name,
+        interfaces,
         token: token.clone(),
         url,
     })?;
@@ -992,18 +1086,23 @@ fn print_remote_banner(info: &RemoteServerInfo, background: bool) {
         println!("  {line}");
     }
     println!();
-    println!("URL:   {}", info.url);
+    println!("Device: {} ({})", info.interface_name, info.lan_ip);
+    println!("URL:    {}", info.url);
     if !info.token.is_empty() {
-        println!("Token: {}", info.token);
+        println!("Token:  {}", info.token);
     }
-    if info.all_ips.len() > 1 {
-        let others: Vec<&String> = info.all_ips.iter().filter(|ip| *ip != &info.lan_ip).collect();
+    if info.interfaces.len() > 1 {
+        let others: Vec<&LanInterface> = info
+            .interfaces
+            .iter()
+            .filter(|i| i.ip != info.lan_ip)
+            .collect();
         if !others.is_empty() {
             println!(
-                "Other IPs: {}  (switch with: termitide remote --host <IP>)",
+                "Other devices: {}  (switch with: termitide remote --host <IP>)",
                 others
                     .iter()
-                    .map(|ip| format!("http://{ip}:{}", info.port))
+                    .map(|i| format!("{} ({})", i.name, i.ip))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -1694,10 +1793,11 @@ Unknown adapter Tailscale:
 Adaptador de Rede sem Fio Wi-Fi:
    Endereço IPv4. . . . . . . .  . . . . . . . : 192.168.15.23(Preferencial)
 ";
-        let ips = parse_ipconfig_ipv4(sample);
-        assert_eq!(ips[0], "192.168.15.23");
-        assert!(ips.contains(&"172.24.160.1".to_string()));
-        assert!(ips.contains(&"100.88.12.5".to_string()));
+        let ifaces = parse_ipconfig_ipv4(sample);
+        assert_eq!(ifaces[0].ip, "192.168.15.23");
+        assert_eq!(ifaces[0].name, "Wi-Fi");
+        assert!(ifaces.iter().any(|i| i.ip == "172.24.160.1"));
+        assert!(ifaces.iter().any(|i| i.ip == "100.88.12.5" && i.name == "Tailscale"));
     }
 
     #[test]
@@ -1706,8 +1806,10 @@ Adaptador de Rede sem Fio Wi-Fi:
 3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
 2: wlan0      inet 192.168.1.42/24 brd 192.168.1.255 scope global dynamic wlan0
 ";
-        let ips = parse_linux_ip_addr(sample);
-        assert_eq!(ips[0], "192.168.1.42");
-        assert_eq!(ips[1], "172.17.0.1");
+        let ifaces = parse_linux_ip_addr(sample);
+        assert_eq!(ifaces[0].ip, "192.168.1.42");
+        assert_eq!(ifaces[0].name, "wlan0");
+        assert_eq!(ifaces[1].ip, "172.17.0.1");
+        assert_eq!(ifaces[1].name, "docker0");
     }
 }

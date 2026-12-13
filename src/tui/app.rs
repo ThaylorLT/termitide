@@ -1174,23 +1174,27 @@ impl App {
             }
             KeyCode::Char('i') => {
                 if let Some(info) = &self.remote_info {
-                    if info.all_ips.len() > 1 {
+                    if info.interfaces.len() > 1 {
                         let cur_idx = info
-                            .all_ips
+                            .interfaces
                             .iter()
-                            .position(|ip| ip == &info.lan_ip)
+                            .position(|i| i.ip == info.lan_ip)
                             .unwrap_or(0);
-                        let next_ip = info.all_ips[(cur_idx + 1) % info.all_ips.len()].clone();
-                        match info.with_ip(&next_ip) {
+                        let next_iface =
+                            info.interfaces[(cur_idx + 1) % info.interfaces.len()].clone();
+                        match info.with_interface(&next_iface) {
                             Ok(updated) => {
                                 let url = updated.url.clone();
                                 self.remote_info = Some(updated);
-                                self.set_info(format!("Switched QR IP to {next_ip}: {url}"));
+                                self.set_info(format!(
+                                    "Switched device to {} ({}): {url}",
+                                    next_iface.name, next_iface.ip
+                                ));
                             }
                             Err(e) => self.set_error(format!("QR update failed: {e}")),
                         }
                     } else {
-                        self.set_info("Only one LAN IP address detected on this computer.");
+                        self.set_info("Only one network device detected on this computer.");
                     }
                 }
             }
