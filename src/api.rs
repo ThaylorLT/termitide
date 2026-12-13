@@ -627,10 +627,23 @@ pub enum PlaylistOrigin {
 
 /// Returns `true` if a playlist was created by a TIDAL user rather than TIDAL editorial/curators.
 pub fn is_user_playlist(p: &tidalrs::Playlist) -> bool {
-    match p.playlist_type.as_deref() {
-        Some(t) if t.eq_ignore_ascii_case("USER") => true,
-        Some(_) => false,
-        None => p.creator.id.is_some_and(|id| id != 0),
+    match p.playlist_type.as_deref().map(str::trim) {
+        Some(t)
+            if t.eq_ignore_ascii_case("USER")
+                || t.eq_ignore_ascii_case("PUBLIC")
+                || t.eq_ignore_ascii_case("USER_PUBLIC") =>
+        {
+            true
+        }
+        Some(t)
+            if t.eq_ignore_ascii_case("EDITORIAL")
+                || t.eq_ignore_ascii_case("ARTIST")
+                || t.eq_ignore_ascii_case("MIX")
+                || t.eq_ignore_ascii_case("PODCAST") =>
+        {
+            false
+        }
+        _ => p.creator.id.is_some_and(|id| id != 0),
     }
 }
 
@@ -658,10 +671,22 @@ pub fn filter_playlists_by_origin(
     }
 }
 
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LenientPlaylistCreator {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
     id: Option<u64>,
 }
 
@@ -701,7 +726,7 @@ struct LenientPlaylist {
     #[serde(default)]
     custom_image_url: Option<String>,
     #[serde(default)]
-    promoted_artists: Option<Vec<tidalrs::ArtistSummary>>,
+    promoted_artists: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     etag: Option<String>,
 }
@@ -714,6 +739,12 @@ fn try_parse_playlist(val: &serde_json::Value) -> Option<tidalrs::Playlist> {
     if raw.uuid.is_empty() || raw.title.is_empty() {
         return None;
     }
+    let promoted_artists = raw.promoted_artists.map(|items| {
+        items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<tidalrs::ArtistSummary>(v).ok())
+            .collect()
+    });
     Some(tidalrs::Playlist {
         uuid: raw.uuid,
         title: raw.title,
@@ -734,7 +765,7 @@ fn try_parse_playlist(val: &serde_json::Value) -> Option<tidalrs::Playlist> {
         image: raw.image,
         square_image: raw.square_image,
         custom_image_url: raw.custom_image_url,
-        promoted_artists: raw.promoted_artists,
+        promoted_artists,
         etag: raw.etag,
     })
 }
@@ -765,8 +796,27 @@ pub fn parse_playlists_from_json(root: &serde_json::Value) -> Vec<tidalrs::Playl
     out
 }
 
+fn matches_playlist_query(p: &tidalrs::Playlist, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let title = p.title.to_lowercase();
+    let desc = p.description.to_lowercase();
+    if title.contains(&q) || desc.contains(&q) {
+        return true;
+    }
+    let words: Vec<&str> = q.split_whitespace().collect();
+    words.len() > 1
+        && words
+            .iter()
+            .all(|w| title.contains(w) || desc.contains(w))
+}
+
 /// Search TIDAL playlists with safe limit clamping (TIDAL caps `/search/top-hits` at 50),
-/// lenient JSON deserialization for user playlists, and origin filtering (`All`, `User`, `Tidal`).
+/// `supportsUserData=true` so user-created playlists are returned, paginated fallback across
+/// `/search/top-hits` and `/search/playlists`, lenient JSON deserialization, and origin
+/// filtering (`All`, `User`, `Tidal`).
 pub async fn search_playlists(
     config: &Config,
     client: &TidalClient,
@@ -785,7 +835,7 @@ pub async fn search_playlists(
         "true"
     };
 
-    let attempts: [(&str, Vec<(&str, String)>); 3] = [
+    let mut attempts: Vec<(&str, Vec<(&str, String)>)> = vec![
         (
             "/search/top-hits",
             vec![
@@ -793,6 +843,8 @@ pub async fn search_playlists(
                 ("types", "PLAYLISTS".to_string()),
                 ("limit", req_limit.to_string()),
                 ("includeUserPlaylists", include_user.to_string()),
+                ("supportsUserData", "true".to_string()),
+                ("includeContributions", "true".to_string()),
                 ("locale", "en_US".to_string()),
                 ("deviceType", "BROWSER".to_string()),
             ],
@@ -801,36 +853,97 @@ pub async fn search_playlists(
             "/search/playlists",
             vec![
                 ("query", query.to_string()),
-                ("limit", req_limit.min(30).to_string()),
-                ("locale", "en_US".to_string()),
-                ("deviceType", "BROWSER".to_string()),
-            ],
-        ),
-        (
-            "/search/top-hits",
-            vec![
-                ("query", query.to_string()),
-                ("types", "PLAYLISTS".to_string()),
-                ("limit", target_limit.min(25).to_string()),
+                ("limit", req_limit.to_string()),
+                ("offset", "0".to_string()),
+                ("includeUserPlaylists", include_user.to_string()),
+                ("supportsUserData", "true".to_string()),
                 ("locale", "en_US".to_string()),
                 ("deviceType", "BROWSER".to_string()),
             ],
         ),
     ];
 
+    if origin == PlaylistOrigin::User {
+        // TIDAL ranks editorial playlists ahead of community/user playlists;
+        // check the second page of `/search/playlists` if page 1 is mostly editorial.
+        attempts.push((
+            "/search/playlists",
+            vec![
+                ("query", query.to_string()),
+                ("limit", "50".to_string()),
+                ("offset", "50".to_string()),
+                ("includeUserPlaylists", "true".to_string()),
+                ("supportsUserData", "true".to_string()),
+                ("locale", "en_US".to_string()),
+                ("deviceType", "BROWSER".to_string()),
+            ],
+        ));
+    }
+
+    attempts.push((
+        "/search/top-hits",
+        vec![
+            ("query", query.to_string()),
+            ("types", "PLAYLISTS".to_string()),
+            ("limit", target_limit.min(25).to_string()),
+            ("locale", "en_US".to_string()),
+            ("deviceType", "BROWSER".to_string()),
+        ],
+    ));
+
+    let mut collected: Vec<tidalrs::Playlist> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut any_ok = false;
     let mut last_err = None;
-    for (path, params) in attempts {
-        match tidal_get_json_query_with_refresh(config, client, path, &params).await {
+
+    for (idx, (path, params)) in attempts.iter().enumerate() {
+        // Skip the minimal fallback (last attempt) if an earlier endpoint already succeeded.
+        if idx + 1 == attempts.len() && any_ok {
+            break;
+        }
+        match tidal_get_json_query_with_refresh(config, client, path, params).await {
             Ok(json) => {
+                any_ok = true;
                 let parsed = parse_playlists_from_json(&json);
-                let mut filtered = filter_playlists_by_origin(parsed, origin);
-                filtered.truncate(target_limit as usize);
-                return Ok(filtered);
+                let filtered = filter_playlists_by_origin(parsed, origin);
+                for pl in filtered {
+                    if seen.insert(pl.uuid.clone()) {
+                        collected.push(pl);
+                    }
+                }
+                // For `All` or `Tidal`, the first successful response with results is enough.
+                // For `User`, keep checking fallback/paginated endpoints until we hit `target_limit`.
+                if collected.len() >= target_limit as usize
+                    || (origin != PlaylistOrigin::User && !collected.is_empty())
+                {
+                    break;
+                }
             }
             Err(e) => {
                 last_err = Some(e);
             }
         }
+    }
+
+    // For User Playlists, also include matching playlists from the authenticated user's own
+    // TIDAL library (TIDAL's global search often omits personal playlists).
+    if origin == PlaylistOrigin::User && collected.len() < target_limit as usize {
+        if let Ok(mine) = client.user_playlists(Some(0), Some(100)).await {
+            any_ok = true;
+            for mut pl in mine.items {
+                if matches_playlist_query(&pl, query) && seen.insert(pl.uuid.clone()) {
+                    if pl.playlist_type.is_none() {
+                        pl.playlist_type = Some("USER".into());
+                    }
+                    collected.push(pl);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        collected.truncate(target_limit as usize);
+        return Ok(collected);
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("playlist search failed")))
@@ -1182,13 +1295,27 @@ mod tests {
                 {
                     "uuid": "direct-u1",
                     "title": "Direct Search Playlist",
-                    "creator": { "id": 42 },
-                    "type": "USER"
+                    "creator": { "id": "42" },
+                    "type": "PUBLIC",
+                    "promotedArtists": [
+                        { "id": "not-a-number", "name": null }
+                    ]
+                },
+                {
+                    "uuid": "direct-u2",
+                    "title": "Empty Type With Creator",
+                    "creator": { "id": 98765 },
+                    "type": ""
                 }
             ]
         });
         let direct = parse_playlists_from_json(&direct_payload);
-        assert_eq!(direct.len(), 1);
+        assert_eq!(direct.len(), 2);
         assert_eq!(direct[0].title, "Direct Search Playlist");
+        assert_eq!(direct[0].creator.id, Some(42));
+        assert!(is_user_playlist(&direct[0]));
+        assert!(is_user_playlist(&direct[1]));
+        assert!(matches_playlist_query(&direct[0], "direct playlist"));
+        assert!(!matches_playlist_query(&direct[0], "ambient"));
     }
 }
