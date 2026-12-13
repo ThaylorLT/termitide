@@ -30,6 +30,7 @@ pub enum Screen {
     Queue,
     Account,
     Keybindings,
+    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +216,7 @@ pub enum BgEvent {
     LastFmLoginFinished(Result<LastFmSession, String>),
     LastFmSynced(Result<String, String>),
     UpdateFinished(Result<String, String>),
+    RemoteStarted(Result<crate::remote::RemoteHandle, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +230,7 @@ pub enum LastFmLoginState {
 pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
     (
         "Player Window",
-        "Now playing, synced lyrics, play progression, shuffle, radio & liked controls",
+        "Now playing, Next Up, synced lyrics, play progression, shuffle & liked controls",
         Screen::Player,
     ),
     (
@@ -266,6 +268,11 @@ pub const MAIN_MENU_ITEMS: &[(&str, &str, Screen)] = &[
         "Customize & save TUI keybindings (stored in keybindings.json, survives updates)",
         Screen::Keybindings,
     ),
+    (
+        "Phone Remote (QR)",
+        "Scan QR code on your phone to control playback, queue, search & lyrics over Wi-Fi",
+        Screen::Remote,
+    ),
 ];
 
 pub struct App {
@@ -283,6 +290,10 @@ pub struct App {
     pub keybinds: KeyBindings,
     pub keybind_selected: usize,
     pub keybind_capturing: bool,
+
+    // Phone Web Remote state
+    pub remote_handle: Option<crate::remote::RemoteHandle>,
+    pub remote_starting: bool,
 
     // Auth, Last.fm & System state
     pub auth: Option<StoredAuth>,
@@ -388,12 +399,15 @@ impl App {
                 Screen::Queue => 5,
                 Screen::Account => 6,
                 Screen::Keybindings => 7,
+                Screen::Remote => 8,
                 Screen::MainMenu => 0,
             },
             modal: None,
             keybinds,
             keybind_selected: 0,
             keybind_capturing: false,
+            remote_handle: None,
+            remote_starting: false,
             auth: stored_auth,
             device_login: DeviceLoginState::Idle,
             lastfm: stored_lastfm,
@@ -917,6 +931,19 @@ impl App {
                     Err(e) => self.set_error(format!("Update failed: {e}")),
                 }
             }
+            BgEvent::RemoteStarted(res) => {
+                self.remote_starting = false;
+                match res {
+                    Ok(handle) => {
+                        let url = handle.info.url.clone();
+                        self.remote_handle = Some(handle);
+                        self.set_info(format!("Phone Remote active: {url}"));
+                    }
+                    Err(e) => {
+                        self.set_error(format!("Could not start Phone Remote: {e}"));
+                    }
+                }
+            }
         }
     }
 
@@ -982,6 +1009,7 @@ impl App {
             Screen::Queue => self.handle_queue_key(key),
             Screen::Account => self.handle_account_key(key),
             Screen::Keybindings => self.handle_keybindings_key(key),
+            Screen::Remote => self.handle_remote_key(key),
         }
     }
 
@@ -1032,6 +1060,11 @@ impl App {
             }
             Screen::Keybindings => {
                 self.keybind_capturing = false;
+            }
+            Screen::Remote => {
+                if self.remote_handle.is_none() && !self.remote_starting {
+                    self.spawn_start_remote();
+                }
             }
             Screen::MainMenu => {}
         }
@@ -1091,9 +1124,52 @@ impl App {
             KeyCode::Char('6') => self.open_screen(Screen::Queue),
             KeyCode::Char('7') => self.open_screen(Screen::Account),
             KeyCode::Char('8') => self.open_screen(Screen::Keybindings),
+            KeyCode::Char('9') => self.open_screen(Screen::Remote),
             KeyCode::Esc => self.should_quit = true,
             _ => {}
         }
+    }
+
+    fn handle_remote_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::MainMenu,
+            KeyCode::Enter | KeyCode::Char('s') => {
+                if let Some(mut handle) = self.remote_handle.take() {
+                    handle.stop();
+                    self.set_info("Phone Remote server stopped.");
+                } else if !self.remote_starting {
+                    self.spawn_start_remote();
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(mut handle) = self.remote_handle.take() {
+                    handle.stop();
+                }
+                if !self.remote_starting {
+                    self.spawn_start_remote();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_start_remote(&mut self) {
+        self.remote_starting = true;
+        let config = self.config.clone();
+        let quality = self.quality;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = crate::remote::start_background(
+                config,
+                quality,
+                "0.0.0.0",
+                crate::remote::DEFAULT_REMOTE_PORT,
+                false,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::RemoteStarted(res));
+        });
     }
 
     fn handle_keybind_capture(&mut self, key: KeyEvent) {

@@ -11,6 +11,7 @@ mod lastfm;
 mod lyrics;
 mod output;
 mod player;
+mod remote;
 mod tui;
 mod updater;
 
@@ -264,6 +265,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             PathCommand::Remove => commands::system::path_remove()?,
             PathCommand::Status => commands::system::path_status(json)?,
         },
+        Command::Remote {
+            port,
+            bind,
+            no_auth,
+        } => {
+            remote::run_cli(config, quality, &bind, port, no_auth).await?;
+        }
         Command::Kill => commands::player::kill(json)?,
         Command::Update { check, force } => commands::system::update(check, force, json).await?,
     }

@@ -36,9 +36,13 @@ with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL 
 - **OAuth2 Device Flow login & secure token storage**: `termitide auth login` stores tokens in `~/.config/termitide/tokens.json` (`0600` permissions on Linux) / `%APPDATA%\termitide\tokens.json` on Windows with automatic token refresh, plus interactive login right inside the TUI.
 - **Dedicated Player Window** (Main Menu `[1]`, press `[w]` anywhere, or `termitide player window`):
   - **Synced & Plain Lyrics** (TIDAL `/v1/tracks/{id}/lyrics` with automatic `lrclib.net` fallback; highlights and auto-scrolls the active LRC line in real time)
+  - **Next Up Preview** (`⏭ Next Up` card showing the upcoming track in the queue with artist, album, and duration)
   - **Live Play Progression** (real-time progress bar, elapsed/remaining/total time, interactive seeking `←`/`→`)
   - **Liked Songs Indicator & Toggle** (`♥ IN LIKED SONGS` / `♡ NOT IN LIKED SONGS`, press `[l]` to like/unlike instantly)
   - **Live Status Badges** (`▶ PLAYING`, quality tier, `⇄ SHUFFLE`, `♪ LAST.FM` / `♪ SCROBBLED`)
+- **Phone Web Remote with QR Code** (Main Menu `[9]` or `termitide remote`):
+  - Starts a lightweight local web server on your LAN with a scannable terminal QR code and pairing token
+  - Control playback, seek, volume, shuffle, like, Track Radio, Next Up, Queue, Search, and Synced Lyrics directly from your phone browser (no app install required)
 - **Interactive Playlist Manager** (Main Menu `[2]` or `termitide tui --playlists`):
   - Browse all your playlists & inspect tracks (with `♥` liked indicators)
   - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)
@@ -115,7 +119,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Global | `m` / `Esc` | Return to **Main Menu** |
 | Global | `Space` | Play / Pause toggle |
 | Global | `Q` / `Ctrl+C` | Quit |
-| Main Menu | `↑`/`↓` or `1`–`7`, `Enter` | Open Player Window, Playlists, Mixes & Radio, Search, Liked Songs, Queue, or Account/Login |
+| Main Menu | `↑`/`↓` or `1`–`9`, `Enter` | Open Player Window, Playlists, Mixes & Radio, Search, Liked Songs, Queue, Account/Login, Keybindings, or Phone Remote (QR) |
 | Player Window | `n` / `p` | Next / Previous track |
 | Player Window | `z` | Toggle **Queue Shuffle** (`⇄ SHUFFLE`) |
 | Player Window | `r` | Start **Track Radio** from the currently playing track |
@@ -141,16 +145,18 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Account | `c` / `s` / `v` / `y` / `u` | Connect Last.fm (1-click) / Toggle scrobbling / Loved sync / Sync now / Disconnect |
 | Account | `p` / `k` / `U` / `Shift+K` | PATH install / Keybindings / Self-update / Kill all background processes |
 | Keybindings | `Enter` / `r` / `Shift+R` | Rebind selected action / Reset selected / Reset all (saved in `keybindings.json`, persists across updates) |
+| Phone Remote | `Enter` / `s` / `r` | Start or stop phone remote server / Regenerate QR pairing token |
 
 ---
 
 ## CLI Commands
 
 ```sh
-# System PATH, Process Control & Self-Update
+# System PATH, Process Control, Phone Remote & Self-Update
 termitide path add           # Install binary as `termitide` into ~/.local/bin (Linux) or %LOCALAPPDATA%\Programs\termitide\termitide.exe (Windows) & add to PATH
 termitide path status        # Check whether termitide is installed and active in PATH
 termitide path remove        # Remove installed binary and PATH entry
+termitide remote             # Start Phone Web Remote server & print scannable QR code (--port 8742 --bind 0.0.0.0)
 termitide kill               # Stop & forcefully kill all background termitide processes (also `termitide player kill`)
 termitide update --check     # Check if a newer GitHub Release is available
 termitide update             # Download, verify SHA-256, and update in place

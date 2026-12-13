@@ -1,7 +1,7 @@
 use crate::keybindings::BindAction;
 use crate::output::{artists_line, fmt_duration};
 use crate::tui::app::{App, Modal, Screen, MAIN_MENU_ITEMS};
-use crate::tui::{artist_view, keybinds_view, mix_view, player_view, playlist_view, views};
+use crate::tui::{artist_view, keybinds_view, mix_view, player_view, playlist_view, remote_view, views};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -44,6 +44,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Screen::Queue => views::render_queue(f, app, chunks[1]),
         Screen::Account => views::render_account(f, app, chunks[1]),
         Screen::Keybindings => keybinds_view::render(f, app, chunks[1]),
+        Screen::Remote => remote_view::render(f, app, chunks[1]),
     }
 
     if show_mini_player {
@@ -70,6 +71,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         Screen::Queue => "Main Menu › Queue",
         Screen::Account => "Main Menu › Account & Login",
         Screen::Keybindings => "Main Menu › Keybindings",
+        Screen::Remote => "Main Menu › Phone Remote (QR)",
     };
 
     let user_badge = match &app.auth {
@@ -128,7 +130,7 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             format!(
-                "Use ↑/↓ (or 1-8) and Enter to open a screen · Press [{}] anytime for the Player Window",
+                "Use ↑/↓ (or 1-9) and Enter to open a screen · Press [{}] anytime for the Player Window",
                 app.keybinds.label(BindAction::OpenPlayer)
             ),
             Style::default().fg(Color::Gray),
@@ -154,7 +156,8 @@ fn render_main_menu(f: &mut Frame, app: &App, area: Rect) {
                 4 => "♥",
                 5 => "≡",
                 6 => "⚙",
-                _ => "⌨",
+                7 => "⌨",
+                _ => "◎",
             };
             let title_style = if i == 4 {
                 Style::default()
@@ -290,7 +293,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let kb = &app.keybinds;
     let text = match app.screen {
         Screen::MainMenu => format!(
-            " [↑/↓] Navigate  [Enter / 1-8] Open  [{}] Player Window  [{}] Play/Pause  [{}] Quit",
+            " [↑/↓] Navigate  [Enter / 1-9] Open  [{}] Player Window  [{}] Play/Pause  [{}] Quit",
             kb.label(BindAction::OpenPlayer),
             kb.label(BindAction::PlayPause),
             kb.label(BindAction::BackOrQuit),
@@ -689,13 +692,22 @@ mod tests {
             duration_secs: 200.0,
             volume: 80,
             queue_index: Some(0),
-            queue: vec![QueueItem {
-                track_id: 16025251,
-                title: "Windowlicker".into(),
-                artist: "Aphex Twin".into(),
-                album: "Windowlicker EP".into(),
-                duration: 200,
-            }],
+            queue: vec![
+                QueueItem {
+                    track_id: 16025251,
+                    title: "Windowlicker".into(),
+                    artist: "Aphex Twin".into(),
+                    album: "Windowlicker EP".into(),
+                    duration: 200,
+                },
+                QueueItem {
+                    track_id: 16025252,
+                    title: "Xtal".into(),
+                    artist: "Aphex Twin".into(),
+                    album: "Selected Ambient Works 85-92".into(),
+                    duration: 294,
+                },
+            ],
             last_error: None,
             shuffle: true,
             lastfm_enabled: true,
@@ -714,6 +726,8 @@ mod tests {
         let liked_screen = render_to_string(&app, 110, 32);
         assert!(liked_screen.contains("Windowlicker"));
         assert!(liked_screen.contains("Aphex Twin"));
+        assert!(liked_screen.contains("Next Up"));
+        assert!(liked_screen.contains("Xtal"));
         assert!(liked_screen.contains("IN LIKED SONGS"));
         assert!(liked_screen.contains("SHUFFLE"));
         assert!(liked_screen.contains("SCROBBLED"));
@@ -953,6 +967,43 @@ mod tests {
         let capture_screen = render_to_string(&app, 120, 32);
         assert!(capture_screen.contains("Rebind Key"));
         assert!(capture_screen.contains("Press any key for"));
+    }
+
+    #[tokio::test]
+    async fn remote_screen_renders_qr_and_controls() {
+        let (tx, _rx) = mpsc::unbounded_channel::<BgEvent>();
+        let mut app = App::new(
+            Config::default(),
+            AudioQuality::Lossless,
+            "LOSSLESS",
+            Screen::Remote,
+            tx,
+        );
+
+        let stopped_screen = render_to_string(&app, 120, 34);
+        assert!(stopped_screen.contains("Phone Remote (QR)"));
+        assert!(stopped_screen.contains("currently stopped"));
+
+        let handle = crate::remote::start_background(
+            Config::default(),
+            AudioQuality::Lossless,
+            "127.0.0.1",
+            0,
+            false,
+        )
+        .await
+        .expect("start remote on ephemeral port");
+        let url = handle.info.url.clone();
+        app.remote_handle = Some(handle);
+
+        let running_screen = render_to_string(&app, 120, 34);
+        assert!(running_screen.contains("SERVER RUNNING"));
+        assert!(running_screen.contains(&url));
+        assert!(running_screen.contains('█') || running_screen.contains('▀') || running_screen.contains('▄'));
+
+        if let Some(mut h) = app.remote_handle.take() {
+            h.stop();
+        }
     }
 }
 

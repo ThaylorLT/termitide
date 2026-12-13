@@ -24,6 +24,7 @@ comfy-table = "7"
 open = "5"
 ratatui = "0.29"
 crossterm = "0.28"
+qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

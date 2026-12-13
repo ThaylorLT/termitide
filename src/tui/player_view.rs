@@ -35,15 +35,65 @@ fn render_left_column(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(9),    // Now Playing Track Card
+            Constraint::Min(8),    // Now Playing Track Card
+            Constraint::Length(4), // Next Up in Queue
             Constraint::Length(4), // Liked Songs Status
-            Constraint::Length(6), // Volume & Controls
+            Constraint::Length(5), // Volume & Controls
         ])
         .split(area);
 
     render_track_card(f, app, chunks[0]);
-    render_liked_status_card(f, app, chunks[1]);
-    render_controls_card(f, app, chunks[2]);
+    render_next_up_card(f, app, chunks[1]);
+    render_liked_status_card(f, app, chunks[2]);
+    render_controls_card(f, app, chunks[3]);
+}
+
+fn render_next_up_card(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" ⏭ Next Up ")
+        .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+
+    let lines = if let Some(next) = app.player.next_track() {
+        vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" {}", next.title),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  [{}]", fmt_duration(next.duration)),
+                    Style::default().fg(MUTED),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(format!(" {}", next.artist), Style::default().fg(ACCENT)),
+                if next.album.is_empty() {
+                    Span::raw("")
+                } else {
+                    Span::styled(format!(" · {}", next.album), Style::default().fg(MUTED))
+                },
+            ]),
+        ]
+    } else if app.player.current_track().is_some() {
+        vec![Line::from(Span::styled(
+            " End of queue — press [r] for Track Radio",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        vec![Line::from(Span::styled(
+            " Queue is empty",
+            Style::default().fg(MUTED),
+        ))]
+    };
+
+    let p = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
 }
 
 fn render_track_card(f: &mut Frame, app: &App, area: Rect) {

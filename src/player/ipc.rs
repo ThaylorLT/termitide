@@ -61,6 +61,10 @@ impl PlayerSnapshot {
         self.queue_index.and_then(|i| self.queue.get(i))
     }
 
+    pub fn next_track(&self) -> Option<&queue::QueueItem> {
+        self.queue_index.and_then(|i| self.queue.get(i + 1))
+    }
+
     /// Progress ratio clamped in [0.0, 1.0].
     pub fn progress_ratio(&self) -> f64 {
         let total = self.effective_duration();

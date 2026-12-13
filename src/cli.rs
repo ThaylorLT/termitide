@@ -120,6 +120,18 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<PathCommand>,
     },
+    /// Start the Phone Web Remote server and print a scannable QR code
+    Remote {
+        /// Port to listen on (default: 8742)
+        #[arg(long, default_value = "8742")]
+        port: u16,
+        /// Network interface to bind to (default: 0.0.0.0 for LAN access)
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        /// Disable pairing token authentication on the LAN
+        #[arg(long)]
+        no_auth: bool,
+    },
     /// Stop and forcefully kill all background termitide processes
     #[command(alias = "kill-all", alias = "killall")]
     Kill,

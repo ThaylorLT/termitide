@@ -4,6 +4,7 @@ mod keybinds_view;
 mod mix_view;
 mod player_view;
 mod playlist_view;
+mod remote_view;
 mod ui;
 mod views;
 
