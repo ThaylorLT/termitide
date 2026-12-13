@@ -129,7 +129,7 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **Phone Web Remote with QR Code**: Scan a terminal QR code from Main Menu \`[9] Phone Remote (QR)\` or \`termitide remote\` to control playback, seek, volume, shuffle, like, Track Radio, Next Up, Queue, Search, and Synced Lyrics from your phone browser.
+          - **Phone Web Remote (TUI-Styled UI + QR Code)**: Redesigned mobile web interface matching Termitide's crisp monospace terminal UI (\`Now Playing\`, \`Play Progression\`, \`Controls & Volume\`, \`⏭ Next Up\`, \`Queue\`, \`Search\`, and \`Synced Lyrics\`), running as a detached background daemon with named network device switching (\`[i]\`) and 1-click Windows/Linux firewall allow (\`[f]\` / \`termitide remote firewall\`).
           - **Next Up Preview in TUI Player Window**: Shows the upcoming track in the queue right inside the Player Window.
           - **User Playlists Search Fix**: Fixed TIDAL user-created playlist search with \`supportsUserData=true\`, paginated fallbacks, and personal library matching.
           - **Persistent TUI Keybindings Rebind Menu**: Customize any of 19 shortcuts in Main Menu \`[8] Keybindings\` — saved in \`keybindings.json\` so custom binds survive updates.
