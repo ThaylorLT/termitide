@@ -129,10 +129,11 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **Persistent TUI Keybindings Rebind Menu**: Customize any of 19 global, playback, and library shortcuts in Main Menu \`[8] Keybindings\` (or \`[k]\` in Account & Login). Saved in \`keybindings.json\` inside your OS config folder so custom binds survive all future \`termitide update\` runs.
-          - **1-Click Last.fm Connection (No User API Key Required)**: Connect your Last.fm account directly from the TUI Account screen (\`[c]\`) or via \`termitide lastfm login\` — no manual Last.fm API key setup needed.
-          - **Windows Global Media Keys & Process Control**: Hardware Play/Pause, Next, Previous, and Stop media keys on Windows, plus \`termitide kill\` (\`Shift+K\` in TUI) to forcefully terminate background processes.
-          - **Playlist Search Filters & Artist Profiles**: Filter search by User-created or TIDAL-created playlists, and browse Artist Profiles with Albums, EPs & Singles, and Top Tracks.
+          - **Phone Web Remote with QR Code**: Scan a terminal QR code from Main Menu \`[9] Phone Remote (QR)\` or \`termitide remote\` to control playback, seek, volume, shuffle, like, Track Radio, Next Up, Queue, Search, and Synced Lyrics from your phone browser.
+          - **Next Up Preview in TUI Player Window**: Shows the upcoming track in the queue right inside the Player Window.
+          - **User Playlists Search Fix**: Fixed TIDAL user-created playlist search with \`supportsUserData=true\`, paginated fallbacks, and personal library matching.
+          - **Persistent TUI Keybindings Rebind Menu**: Customize any of 19 shortcuts in Main Menu \`[8] Keybindings\` — saved in \`keybindings.json\` so custom binds survive updates.
+          - **1-Click Last.fm Connection & Windows Global Media Keys**: Built-in Last.fm scrobbling/loved-track sync without manual API key setup, hardware media keys on Windows, and \`termitide kill\` (\`Shift+K\`).
 
           ### Downloads
           | Platform | Archive | Standalone Binary |
@@ -148,6 +149,12 @@ jobs:
           EOF
           )
 
+          if [[ "$TAG" == *-* ]]; then
+            RELEASE_FLAG="--prerelease"
+          else
+            RELEASE_FLAG="--latest"
+          fi
+
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
           else
@@ -156,5 +163,5 @@ jobs:
               --target "${{ github.sha }}" \
               --title "termitide ${TAG}" \
               --notes "$NOTES" \
-              --latest
+              "$RELEASE_FLAG"
           fi
