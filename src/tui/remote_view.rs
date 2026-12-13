@@ -136,7 +136,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                     ),
                 ]));
                 info_lines.push(Line::from(Span::styled(
-                    "Press [f] to allow TCP port in Windows Firewall (1-click UAC).",
+                    "Press [f] to allow TCP port in your OS firewall (Windows / Linux ufw / firewalld).",
                     Style::default().fg(Color::Yellow),
                 )));
             }

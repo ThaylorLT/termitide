@@ -352,8 +352,9 @@ pub fn detect_all_lan_ips() -> Vec<String> {
 // Firewall Check & 1-Click Helper (Windows Defender Firewall)
 // ============================================================================
 
-/// Check whether Windows Defender Firewall has an inbound allow rule for the Phone Remote.
-pub fn check_firewall(_port: u16) -> FirewallStatus {
+/// Check whether the OS firewall (Windows Defender Firewall, Linux `ufw`, or Linux `firewalld`)
+/// has an inbound allow rule for the Phone Remote port.
+pub fn check_firewall(port: u16) -> FirewallStatus {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -372,7 +373,7 @@ pub fn check_firewall(_port: u16) -> FirewallStatus {
         match out {
             Ok(o) if o.status.success() => {
                 let txt = String::from_utf8_lossy(&o.stdout);
-                if txt.contains(&_port.to_string()) {
+                if txt.contains(&port.to_string()) {
                     FirewallStatus::Allowed
                 } else {
                     FirewallStatus::BlockedOrMissing
@@ -381,14 +382,79 @@ pub fn check_firewall(_port: u16) -> FirewallStatus {
             _ => FirewallStatus::BlockedOrMissing,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
+        // 1. Check firewalld (Fedora / RHEL / openSUSE / Arch)
+        let firewalld_active = ProcessCommand::new("systemctl")
+            .args(["is-active", "--quiet", "firewalld"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if firewalld_active {
+            let allowed = ProcessCommand::new("firewall-cmd")
+                .args([&format!("--query-port={port}/tcp")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            return if allowed {
+                FirewallStatus::Allowed
+            } else {
+                FirewallStatus::BlockedOrMissing
+            };
+        }
+
+        // 2. Check ufw (Ubuntu / Debian / Mint / Pop!_OS / Arch)
+        let ufw_enabled = std::fs::read_to_string("/etc/ufw/ufw.conf")
+            .map(|c| {
+                c.lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
+            })
+            .unwrap_or(false);
+        if ufw_enabled {
+            // Try reading user.rules directly (works if readable) or `ufw status` if root.
+            if let Ok(rules) = std::fs::read_to_string("/etc/ufw/user.rules") {
+                let needle = format!("--dport {port} ");
+                if rules.contains(&needle) {
+                    return FirewallStatus::Allowed;
+                }
+            }
+            if let Ok(out) = ProcessCommand::new("ufw")
+                .arg("status")
+                .stdin(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if txt.contains(&format!("{port}/tcp")) && txt.contains("ALLOW") {
+                        return FirewallStatus::Allowed;
+                    }
+                }
+            }
+            return FirewallStatus::BlockedOrMissing;
+        }
+
         FirewallStatus::NotApplicable
     }
 }
 
+#[cfg(unix)]
+fn command_exists(bin: &str) -> bool {
+    ProcessCommand::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Add an inbound firewall rule allowing TCP connections from smartphones on the local Wi-Fi.
-/// On Windows, triggers a standard UAC elevation prompt if not already running as Administrator.
+/// - Windows: adds a Windows Defender Firewall rule (auto-triggers UAC elevation if needed).
+/// - Linux: configures `ufw` or `firewalld` via `pkexec` (graphical Polkit prompt) or `sudo`.
 pub fn allow_firewall(port: u16) -> Result<String> {
     #[cfg(windows)]
     {
@@ -441,10 +507,78 @@ pub fn allow_firewall(port: u16) -> Result<String> {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
+        let has_pkexec = command_exists("pkexec");
+        let is_root = unsafe { libc::geteuid() == 0 };
+
+        // 1. firewalld
+        let firewalld_active = ProcessCommand::new("systemctl")
+            .args(["is-active", "--quiet", "firewalld"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if firewalld_active && command_exists("firewall-cmd") {
+            let script = format!(
+                "firewall-cmd --add-port={port}/tcp --permanent && firewall-cmd --reload"
+            );
+            let status = if is_root {
+                ProcessCommand::new("sh").args(["-c", &script]).status()
+            } else if has_pkexec {
+                ProcessCommand::new("pkexec")
+                    .args(["sh", "-c", &script])
+                    .status()
+            } else {
+                ProcessCommand::new("sudo")
+                    .args(["sh", "-c", &script])
+                    .status()
+            };
+            if status.is_ok_and(|s| s.success()) {
+                return Ok(format!(
+                    "Linux firewalld rule added for TCP port {port}."
+                ));
+            }
+            bail!(
+                "Could not add firewalld rule automatically. Run manually:\n  sudo firewall-cmd --add-port={port}/tcp --permanent && sudo firewall-cmd --reload"
+            );
+        }
+
+        // 2. ufw
+        if command_exists("ufw") {
+            let ufw_enabled = std::fs::read_to_string("/etc/ufw/ufw.conf")
+                .map(|c| {
+                    c.lines()
+                        .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
+                })
+                .unwrap_or(false);
+            if ufw_enabled {
+                let port_spec = format!("{port}/tcp");
+                let status = if is_root {
+                    ProcessCommand::new("ufw")
+                        .args(["allow", &port_spec])
+                        .status()
+                } else if has_pkexec {
+                    ProcessCommand::new("pkexec")
+                        .args(["ufw", "allow", &port_spec])
+                        .status()
+                } else {
+                    ProcessCommand::new("sudo")
+                        .args(["ufw", "allow", &port_spec])
+                        .status()
+                };
+                if status.is_ok_and(|s| s.success()) {
+                    return Ok(format!("Linux ufw rule added for TCP port {port}."));
+                }
+                bail!(
+                    "Could not add ufw rule automatically. Run manually:\n  sudo ufw allow {port}/tcp"
+                );
+            }
+        }
+
         Ok(format!(
-            "On Linux, if you have a firewall enabled, run:\n  sudo ufw allow {port}/tcp\n  # or (firewalld): sudo firewall-cmd --add-port={port}/tcp --permanent && sudo firewall-cmd --reload"
+            "No active Linux firewall (ufw/firewalld) detected — TCP port {port} should already be open on your LAN.\nIf you use nftables/iptables, allow inbound TCP port {port}."
         ))
     }
 }
@@ -877,14 +1011,14 @@ fn print_remote_banner(info: &RemoteServerInfo, background: bool) {
     }
     match info.firewall {
         FirewallStatus::Allowed => {
-            println!("Firewall: ✓ Windows Firewall allows TCP port {}", info.port);
+            println!("Firewall: ✓ Allows TCP port {}", info.port);
         }
         FirewallStatus::BlockedOrMissing => {
             println!(
-                "\n⚠ Windows Firewall may block phone connections (timeout on smartphone)."
+                "\n⚠ OS Firewall may block phone connections (timeout on smartphone)."
             );
             println!(
-                "  Fix in 1 click: termitide remote firewall"
+                "  Fix automatically: termitide remote firewall"
             );
         }
         FirewallStatus::NotApplicable => {}

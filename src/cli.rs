@@ -186,7 +186,7 @@ pub enum RemoteCommand {
     Status,
     /// Stop the background Phone Remote server
     Stop,
-    /// Allow incoming smartphone connections through the Windows Firewall (1-click UAC)
+    /// Allow incoming smartphone connections through your firewall (Windows / Linux ufw / firewalld)
     Firewall {
         #[arg(long, default_value = "8742")]
         port: u16,
