@@ -1,3 +1,4 @@
+use crate::remote::FirewallStatus;
 use crate::tui::app::App;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -15,7 +16,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Min(12), Constraint::Length(3)])
         .split(area);
 
-    if let Some(handle) = &app.remote_handle {
+    if let Some(info) = &app.remote_info {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
@@ -28,8 +29,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(ACCENT));
 
-        let qr_lines: Vec<Line> = handle
-            .info
+        let qr_lines: Vec<Line> = info
             .qr_lines
             .iter()
             .map(|row| {
@@ -44,14 +44,14 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             .block(qr_block);
         f.render_widget(qr_para, cols[0]);
 
-        // Right: Connection details & instructions
+        // Right: Connection details, firewall status & instructions
         let info_block = Block::default()
-            .title(" Phone Web Remote ")
+            .title(" Phone Web Remote (Background Daemon) ")
             .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray));
 
-        let info_lines = vec![
+        let mut info_lines = vec![
             Line::from(""),
             Line::from(vec![
                 Span::styled(
@@ -63,7 +63,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    format!("{}:{}", handle.info.lan_ip, handle.info.port),
+                    format!("{}:{}", info.lan_ip, info.port),
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
@@ -75,7 +75,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                handle.info.url.clone(),
+                info.url.clone(),
                 Style::default()
                     .fg(ACCENT)
                     .add_modifier(Modifier::UNDERLINED),
@@ -84,12 +84,66 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             Line::from(vec![
                 Span::styled("Pairing Token: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    handle.info.token.clone(),
+                    info.token.clone(),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
+        ];
+
+        if info.all_ips.len() > 1 {
+            let idx = info
+                .all_ips
+                .iter()
+                .position(|ip| ip == &info.lan_ip)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            info_lines.push(Line::from(vec![
+                Span::styled("LAN Interface: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{idx}/{} — press [i] to switch IP", info.all_ips.len()),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
+
+        info_lines.push(Line::from(""));
+        match info.firewall {
+            FirewallStatus::Allowed => {
+                info_lines.push(Line::from(vec![
+                    Span::styled(
+                        " ✓ FIREWALL OK ",
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  TCP port {} open for phone", info.port),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]));
+            }
+            FirewallStatus::BlockedOrMissing => {
+                info_lines.push(Line::from(vec![
+                    Span::styled(
+                        " ⚠ FIREWALL MAY BLOCK PHONE ",
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                info_lines.push(Line::from(Span::styled(
+                    "Press [f] to allow TCP port in Windows Firewall (1-click UAC).",
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            FirewallStatus::NotApplicable => {}
+        }
+
+        info_lines.extend([
             Line::from(""),
             Line::from(Span::styled(
                 "How to connect:",
@@ -98,23 +152,19 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "1. Make sure your phone is on the same Wi-Fi.",
+                "1. Connect phone to the same Wi-Fi network.",
                 Style::default().fg(Color::Gray),
             )),
             Line::from(Span::styled(
-                "2. Scan the QR code with your camera.",
+                "2. Scan the QR code with your phone camera.",
                 Style::default().fg(Color::Gray),
             )),
             Line::from(Span::styled(
-                "3. Control playback, queue, search & lyrics!",
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Tip: The server stays active while you switch to Player or other screens.",
+                "3. Runs in background — safe to exit TUI or close terminal!",
                 Style::default().fg(Color::DarkGray),
             )),
-        ];
+        ]);
+
         let info_para = Paragraph::new(info_lines)
             .wrap(Wrap { trim: true })
             .block(info_block);
@@ -127,7 +177,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             .border_style(Style::default().fg(ACCENT));
 
         let status = if app.remote_starting {
-            "Starting Phone Remote server…"
+            "Starting background Phone Remote daemon…"
         } else {
             "Phone Remote server is currently stopped."
         };
@@ -146,7 +196,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                " Press [Enter] or [s] to Start Phone Remote Server ",
+                " Press [Enter] or [s] to Start Phone Remote Daemon ",
                 Style::default()
                     .fg(Color::Black)
                     .bg(ACCENT)
@@ -160,18 +210,22 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let help = Paragraph::new(Line::from(vec![
-        Span::styled(" [Enter / s]", Style::default().fg(Color::Green)),
-        Span::raw(if app.remote_handle.is_some() {
-            " Stop Server   "
+        Span::styled(" [Enter/s]", Style::default().fg(Color::Green)),
+        Span::raw(if app.remote_info.is_some() {
+            " Stop  "
         } else {
-            " Start Server   "
+            " Start  "
         }),
         Span::styled("[r]", Style::default().fg(ACCENT)),
-        Span::raw(" New QR Token   "),
+        Span::raw(" New QR  "),
+        Span::styled("[i]", Style::default().fg(ACCENT)),
+        Span::raw(" Switch IP  "),
+        Span::styled("[f]", Style::default().fg(Color::Yellow)),
+        Span::raw(" Allow Firewall  "),
         Span::styled("[w]", Style::default().fg(ACCENT)),
-        Span::raw(" Player Window   "),
+        Span::raw(" Player  "),
         Span::styled("[Esc]", Style::default().fg(ACCENT)),
-        Span::raw(" Main Menu"),
+        Span::raw(" Menu"),
     ]))
     .block(
         Block::default()

@@ -1,44 +1,93 @@
 use crate::api::{self, PlaylistOrigin};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::lyrics;
 use crate::output::{artists_line, fmt_duration};
 use crate::player::{
     self,
     ipc::{self, PlayerClient},
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use qrcode::{Color as QrColor, QrCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tidalrs::{AudioQuality, ResourceType, SearchQuery};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, Mutex, RwLock};
 
 pub const DEFAULT_REMOTE_PORT: u16 = 8742;
 const REMOTE_UI_HTML: &str = include_str!("remote_ui.html");
+#[cfg(windows)]
+const FIREWALL_RULE_NAME: &str = "termitide Phone Remote";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum FirewallStatus {
+    Allowed,
+    BlockedOrMissing,
+    NotApplicable,
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteServerInfo {
     pub url: String,
     pub lan_ip: String,
+    pub all_ips: Vec<String>,
     pub port: u16,
     pub token: String,
+    pub pid: Option<u32>,
+    pub firewall: FirewallStatus,
     pub qr_lines: Vec<String>,
+}
+
+impl RemoteServerInfo {
+    /// Rebuild URL and QR code for another detected LAN IP (when the host has multiple NICs/VPNs).
+    pub fn with_ip(&self, ip: &str) -> Result<Self> {
+        let url = build_remote_url(ip, self.port, &self.token);
+        let qr_lines = render_qr_lines(&url)?;
+        Ok(Self {
+            url,
+            lan_ip: ip.to_string(),
+            all_ips: self.all_ips.clone(),
+            port: self.port,
+            token: self.token.clone(),
+            pid: self.pid,
+            firewall: self.firewall,
+            qr_lines,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteStateFile {
+    pid: u32,
+    bind: String,
+    port: u16,
+    lan_ip: String,
+    #[serde(default)]
+    all_ips: Vec<String>,
+    #[serde(default)]
+    token: String,
+    url: String,
 }
 
 pub struct RemoteHandle {
     pub info: RemoteServerInfo,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 impl RemoteHandle {
     pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+        if let Ok(mut guard) = self.shutdown_tx.try_lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
         }
     }
 }
@@ -54,20 +103,350 @@ struct RemoteState {
     quality: AudioQuality,
     token: Option<String>,
     liked_ids: RwLock<Option<HashSet<u64>>>,
+    shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
-/// Detect the machine's active LAN IPv4 address without sending any network packets.
-pub fn detect_lan_ip() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if !addr.ip().is_loopback() {
-                    return addr.ip().to_string();
+fn build_remote_url(ip: &str, port: u16, token: &str) -> String {
+    if token.is_empty() {
+        format!("http://{ip}:{port}/")
+    } else {
+        format!("http://{ip}:{port}/?token={token}")
+    }
+}
+
+fn remote_state_path() -> Result<PathBuf> {
+    Ok(config::config_dir()?.join("remote_state.json"))
+}
+
+pub fn cleanup_state_file() {
+    if let Ok(path) = remote_state_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn write_state_file(state: &RemoteStateFile) -> Result<()> {
+    let path = remote_state_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_string_pretty(state)?;
+    std::fs::write(path, data)?;
+    Ok(())
+}
+
+fn read_state_file() -> Option<RemoteStateFile> {
+    let path = remote_state_path().ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+// ============================================================================
+// Multi-Interface LAN IP Detection (avoids VPN / WSL / Hyper-V / Docker traps)
+// ============================================================================
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "docker",
+        "tailscale",
+        "wireguard",
+        "zerotier",
+        "wintun",
+        "tap-",
+        "tun",
+        "vpn",
+        "loopback",
+        "bluetooth",
+        "nordlynx",
+        "proton",
+        "hamachi",
+        "radmin",
+        "vbox",
+        "br-",
+        "veth",
+        "virbr",
+        "wg",
+        "zt",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_preferred_physical_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+        || lower.contains("wlan")
+        || lower.contains("ethernet")
+        || lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.starts_with("wl")
+}
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+fn lan_ip_priority(ip: Ipv4Addr, adapter_name: &str) -> u8 {
+    let octets = ip.octets();
+    let virtual_adapter = is_virtual_adapter_name(adapter_name);
+    let physical_adapter = !virtual_adapter && is_preferred_physical_name(adapter_name);
+
+    // 192.168.x.x on a real Wi-Fi/Ethernet adapter is almost always the home/office LAN.
+    if octets[0] == 192 && octets[1] == 168 && octets[3] != 1 && physical_adapter {
+        return 0;
+    }
+    if octets[0] == 192 && octets[1] == 168 && !virtual_adapter {
+        return 1;
+    }
+    // 10.x.x.x on a real physical adapter (not VPN/virtual).
+    if octets[0] == 10 && physical_adapter {
+        return 2;
+    }
+    // 172.16-31.x.x on a real physical adapter.
+    if octets[0] == 172 && (16..=31).contains(&octets[1]) && physical_adapter {
+        return 3;
+    }
+    if !virtual_adapter && ip.is_private() {
+        return 4;
+    }
+    if !virtual_adapter {
+        return 5;
+    }
+    // Virtual / VPN adapters last so phones on Wi-Fi don't time out trying to reach WSL/VPN.
+    6
+}
+
+/// Parse Windows `ipconfig` output into prioritized LAN IPv4 addresses.
+#[cfg(any(windows, test))]
+pub fn parse_ipconfig_ipv4(output: &str) -> Vec<String> {
+    let mut current_adapter = String::new();
+    let mut ranked: Vec<(u8, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Adapter headers in ipconfig have no leading whitespace and end with ':'.
+        if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
+            current_adapter = trimmed.trim_end_matches(':').to_string();
+            continue;
+        }
+        // Look for IPv4 lines (locale-independent: contains "IPv4" or "IP Address" and ": a.b.c.d").
+        if let Some((label, val)) = trimmed.split_once(':') {
+            let label_l = label.to_ascii_lowercase();
+            if label_l.contains("ipv4") || label_l.contains("ip address") || label_l.contains("endereço ipv4") {
+                let candidate = val
+                    .trim()
+                    .split(['(', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if let Ok(ip) = candidate.parse::<Ipv4Addr>() {
+                    if is_usable_lan_ipv4(ip) && seen.insert(ip.to_string()) {
+                        let prio = lan_ip_priority(ip, &current_adapter);
+                        ranked.push((prio, ip.to_string()));
+                    }
                 }
             }
         }
     }
-    "127.0.0.1".to_string()
+
+    ranked.sort_by_key(|(p, _)| *p);
+    ranked.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Parse Linux `ip -4 -o addr show scope global` output into prioritized LAN IPv4 addresses.
+#[cfg(any(unix, test))]
+pub fn parse_linux_ip_addr(output: &str) -> Vec<String> {
+    let mut ranked: Vec<(u8, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Format: "2: wlan0    inet 192.168.1.42/24 brd ..."
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1];
+        if let Some(inet_pos) = parts.iter().position(|&p| p == "inet") {
+            if let Some(cidr) = parts.get(inet_pos + 1) {
+                let ip_str = cidr.split('/').next().unwrap_or("");
+                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                    if is_usable_lan_ipv4(ip) && seen.insert(ip.to_string()) {
+                        let prio = lan_ip_priority(ip, iface);
+                        ranked.push((prio, ip.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    ranked.sort_by_key(|(p, _)| *p);
+    ranked.into_iter().map(|(_, ip)| ip).collect()
+}
+
+fn udp_fallback_lan_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let addr = sock.local_addr().ok()?;
+    if !addr.ip().is_loopback() {
+        Some(addr.ip().to_string())
+    } else {
+        None
+    }
+}
+
+/// Detect all usable LAN IPv4 addresses on this machine, prioritized with physical Wi-Fi/Ethernet
+/// LAN addresses first and VPN/WSL/Hyper-V/Docker virtual adapters last.
+pub fn detect_all_lan_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = ProcessCommand::new("ipconfig")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            ips = parse_ipconfig_ipv4(&text);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(out) = ProcessCommand::new("ip")
+            .args(["-4", "-o", "addr", "show", "scope", "global"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            ips = parse_linux_ip_addr(&text);
+        }
+    }
+
+    if let Some(udp_ip) = udp_fallback_lan_ip() {
+        if !ips.contains(&udp_ip) {
+            ips.push(udp_ip);
+        }
+    }
+
+    if ips.is_empty() {
+        ips.push("127.0.0.1".to_string());
+    }
+    ips
+}
+
+// ============================================================================
+// Firewall Check & 1-Click Helper (Windows Defender Firewall)
+// ============================================================================
+
+/// Check whether Windows Defender Firewall has an inbound allow rule for the Phone Remote.
+pub fn check_firewall(_port: u16) -> FirewallStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = ProcessCommand::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={FIREWALL_RULE_NAME}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                if txt.contains(&_port.to_string()) {
+                    FirewallStatus::Allowed
+                } else {
+                    FirewallStatus::BlockedOrMissing
+                }
+            }
+            _ => FirewallStatus::BlockedOrMissing,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        FirewallStatus::NotApplicable
+    }
+}
+
+/// Add an inbound firewall rule allowing TCP connections from smartphones on the local Wi-Fi.
+/// On Windows, triggers a standard UAC elevation prompt if not already running as Administrator.
+pub fn allow_firewall(port: u16) -> Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // First try directly (succeeds if already running as Administrator).
+        let direct = ProcessCommand::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={FIREWALL_RULE_NAME}"),
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                &format!("localport={port}"),
+                "profile=private,domain,public",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output();
+
+        if direct.as_ref().is_ok_and(|o| o.status.success()) {
+            return Ok(format!(
+                "Windows Firewall rule '{FIREWALL_RULE_NAME}' added for TCP port {port}."
+            ));
+        }
+
+        // Not elevated: launch elevated `netsh` via PowerShell UAC prompt.
+        let ps = format!(
+            "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList \
+             'advfirewall','firewall','add','rule','name=\"{FIREWALL_RULE_NAME}\"','dir=in','action=allow','protocol=TCP','localport={port}','profile=private,domain,public'"
+        );
+        let status = ProcessCommand::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .status()
+            .context("launching elevated Windows Firewall setup")?;
+
+        if status.success() && check_firewall(port) == FirewallStatus::Allowed {
+            Ok(format!(
+                "Windows Firewall rule '{FIREWALL_RULE_NAME}' added for TCP port {port}."
+            ))
+        } else {
+            bail!(
+                "Firewall rule was not added (UAC cancelled or failed). Run in an Admin terminal:\n  netsh advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP localport={port} profile=private,domain,public"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "On Linux, if you have a firewall enabled, run:\n  sudo ufw allow {port}/tcp\n  # or (firewalld): sudo firewall-cmd --add-port={port}/tcp --permanent && sudo firewall-cmd --reload"
+        ))
+    }
 }
 
 /// Generate a URL-safe alphanumeric pairing token.
@@ -122,7 +501,8 @@ pub fn render_qr_lines(data: &str) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// Start the Phone Web Remote HTTP server in a background tokio task and return a `RemoteHandle`.
+/// Start the Phone Web Remote HTTP server in-process in a background tokio task (used in tests).
+#[cfg(test)]
 pub async fn start_background(
     config: Config,
     quality: AudioQuality,
@@ -130,14 +510,31 @@ pub async fn start_background(
     port: u16,
     no_auth: bool,
 ) -> Result<RemoteHandle> {
+    start_background_with_host(config, quality, bind, port, None, no_auth).await
+}
+
+pub async fn start_background_with_host(
+    config: Config,
+    quality: AudioQuality,
+    bind: &str,
+    port: u16,
+    host_override: Option<&str>,
+    no_auth: bool,
+) -> Result<RemoteHandle> {
     let listener = TcpListener::bind((bind, port))
         .await
         .with_context(|| format!("binding Phone Remote server on {bind}:{port}"))?;
     let actual_port = listener.local_addr()?.port();
-    let lan_ip = if bind != "0.0.0.0" && bind != "::" {
+    let all_ips = detect_all_lan_ips();
+    let lan_ip = if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
+        h.trim().to_string()
+    } else if bind != "0.0.0.0" && bind != "::" {
         bind.to_string()
     } else {
-        detect_lan_ip()
+        all_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string())
     };
 
     let token = if no_auth {
@@ -145,18 +542,19 @@ pub async fn start_background(
     } else {
         generate_token()
     };
-    let url = if token.is_empty() {
-        format!("http://{lan_ip}:{actual_port}/")
-    } else {
-        format!("http://{lan_ip}:{actual_port}/?token={token}")
-    };
+    let url = build_remote_url(&lan_ip, actual_port, &token);
     let qr_lines = render_qr_lines(&url)?;
+    let firewall = check_firewall(actual_port);
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let shutdown_arc = Arc::new(Mutex::new(Some(shutdown_tx)));
 
     let state = Arc::new(RemoteState {
         config,
         quality,
         token: (!token.is_empty()).then_some(token.clone()),
         liked_ids: RwLock::new(None),
+        shutdown_tx: Arc::clone(&shutdown_arc),
     });
 
     // Warm up favorite track IDs in the background so the heart button reflects liked state.
@@ -171,16 +569,19 @@ pub async fn start_background(
         });
     }
 
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
+                    let Ok((stream, peer)) = accepted else { continue };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, st).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            handle_http_connection(stream, peer, st),
+                        )
+                        .await;
                     });
                 }
             }
@@ -191,39 +592,365 @@ pub async fn start_background(
         info: RemoteServerInfo {
             url,
             lan_ip,
+            all_ips,
             port: actual_port,
             token,
+            pid: Some(std::process::id()),
+            firewall,
             qr_lines,
         },
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_tx: shutdown_arc,
     })
 }
 
-/// Run the Phone Remote server in foreground CLI mode (`termitide remote`), printing the QR code.
-pub async fn run_cli(
+// ============================================================================
+// Detached Background Remote Daemon (so CLI & TUI never lock the terminal)
+// ============================================================================
+
+async fn ping_remote_daemon(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(&addr)).await
+    else {
+        return false;
+    };
+    let req = format!("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    matches!(
+        tokio::time::timeout(Duration::from_millis(350), stream.read(&mut buf)).await,
+        Ok(Ok(n)) if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("200 OK")
+    )
+}
+
+/// Check if a detached Phone Remote daemon is already running and return its connection info.
+pub async fn get_running_daemon() -> Option<RemoteServerInfo> {
+    let st = read_state_file()?;
+    if !ping_remote_daemon(st.port).await {
+        cleanup_state_file();
+        return None;
+    }
+    let all_ips = if st.all_ips.is_empty() {
+        detect_all_lan_ips()
+    } else {
+        st.all_ips
+    };
+    let qr_lines = render_qr_lines(&st.url).ok()?;
+    let firewall = check_firewall(st.port);
+    Some(RemoteServerInfo {
+        url: st.url,
+        lan_ip: st.lan_ip,
+        all_ips,
+        port: st.port,
+        token: st.token,
+        pid: Some(st.pid),
+        firewall,
+        qr_lines,
+    })
+}
+
+/// Stop the detached Phone Remote daemon cleanly (HTTP `/api/shutdown` + PID fallback).
+pub async fn stop_background_daemon() -> Result<bool> {
+    let Some(st) = read_state_file() else {
+        return Ok(false);
+    };
+
+    // 1. Graceful HTTP shutdown on loopback.
+    let addr = format!("127.0.0.1:{}", st.port);
+    if let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr)).await
+    {
+        let token_hdr = if st.token.is_empty() {
+            String::new()
+        } else {
+            format!("X-Remote-Token: {}\r\n", st.token)
+        };
+        let req = format!(
+            "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{token_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n",
+            st.port
+        );
+        let _ = stream.write_all(req.as_bytes()).await;
+        let mut buf = [0u8; 128];
+        let _ = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await;
+    }
+
+    // Wait briefly for process to exit; force-kill PID if still alive.
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline && ping_remote_daemon(st.port).await {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    if ping_remote_daemon(st.port).await && st.pid != 0 && st.pid != std::process::id() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = ProcessCommand::new("taskkill")
+                .args(["/F", "/PID", &st.pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::kill(st.pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
+    cleanup_state_file();
+    Ok(true)
+}
+
+/// Spawn a detached `termitide __remote-daemon` process and wait until it is ready.
+pub async fn spawn_detached_daemon(
+    bind: &str,
+    port: u16,
+    host_override: Option<&str>,
+    no_auth: bool,
+) -> Result<RemoteServerInfo> {
+    cleanup_state_file();
+
+    let exe = std::env::current_exe().context("locating current termitide executable")?;
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.arg("__remote-daemon")
+        .args(["--bind", bind, "--port", &port.to_string()]);
+    if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--host", h.trim()]);
+    }
+    if no_auth {
+        cmd.arg("--no-auth");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    cmd.spawn()
+        .context("failed to spawn background Phone Remote daemon")?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Some(info) = get_running_daemon().await {
+            return Ok(info);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    bail!("Phone Remote daemon started but did not become ready on {bind}:{port} (port may already be in use)")
+}
+
+/// Ensure a detached background Phone Remote daemon is running (reusing existing if active).
+pub async fn ensure_background_daemon(
+    bind: &str,
+    port: u16,
+    host_override: Option<&str>,
+    no_auth: bool,
+) -> Result<RemoteServerInfo> {
+    if let Some(existing) = get_running_daemon().await {
+        if host_override.is_none() || host_override == Some(existing.lan_ip.as_str()) {
+            return Ok(existing);
+        }
+        let _ = stop_background_daemon().await;
+    }
+    spawn_detached_daemon(bind, port, host_override, no_auth).await
+}
+
+/// Entry point for the hidden detached `termitide __remote-daemon` process.
+pub async fn run_daemon_forever(
     config: Config,
     quality: AudioQuality,
     bind: &str,
     port: u16,
+    host_override: Option<&str>,
     no_auth: bool,
 ) -> Result<()> {
-    let mut handle = start_background(config, quality, bind, port, no_auth).await?;
+    let listener = TcpListener::bind((bind, port))
+        .await
+        .with_context(|| format!("binding Phone Remote daemon on {bind}:{port}"))?;
+    let actual_port = listener.local_addr()?.port();
+    let all_ips = detect_all_lan_ips();
+    let lan_ip = if let Some(h) = host_override.filter(|s| !s.trim().is_empty()) {
+        h.trim().to_string()
+    } else if bind != "0.0.0.0" && bind != "::" {
+        bind.to_string()
+    } else {
+        all_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    };
+    let token = if no_auth {
+        String::new()
+    } else {
+        generate_token()
+    };
+    let url = build_remote_url(&lan_ip, actual_port, &token);
 
+    write_state_file(&RemoteStateFile {
+        pid: std::process::id(),
+        bind: bind.to_string(),
+        port: actual_port,
+        lan_ip,
+        all_ips,
+        token: token.clone(),
+        url,
+    })?;
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let shutdown_arc = Arc::new(Mutex::new(Some(shutdown_tx)));
+    let state = Arc::new(RemoteState {
+        config,
+        quality,
+        token: (!token.is_empty()).then_some(token),
+        liked_ids: RwLock::new(None),
+        shutdown_tx: Arc::clone(&shutdown_arc),
+    });
+
+    // Warm up favorite track IDs in the background.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Ok(client) = api::authenticated_client(&st.config) {
+                if let Ok(ids) = api::fetch_favorite_track_ids(&st.config, &client).await {
+                    *st.liked_ids.write().await = Some(ids);
+                }
+            }
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => break,
+            _ = tokio::signal::ctrl_c() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        handle_http_connection(stream, peer, st),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    cleanup_state_file();
+    Ok(())
+}
+
+fn print_remote_banner(info: &RemoteServerInfo, background: bool) {
     println!("◆ Termitide Phone Remote");
     println!("Scan this QR code with your phone (same Wi-Fi network):\n");
-    for line in &handle.info.qr_lines {
+    for line in &info.qr_lines {
         println!("  {line}");
     }
     println!();
-    println!("URL:   {}", handle.info.url);
-    if !handle.info.token.is_empty() {
-        println!("Token: {}", handle.info.token);
+    println!("URL:   {}", info.url);
+    if !info.token.is_empty() {
+        println!("Token: {}", info.token);
     }
-    println!("\nPress Ctrl+C to stop the Phone Remote server.");
+    if info.all_ips.len() > 1 {
+        let others: Vec<&String> = info.all_ips.iter().filter(|ip| *ip != &info.lan_ip).collect();
+        if !others.is_empty() {
+            println!(
+                "Other IPs: {}  (switch with: termitide remote --host <IP>)",
+                others
+                    .iter()
+                    .map(|ip| format!("http://{ip}:{}", info.port))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    match info.firewall {
+        FirewallStatus::Allowed => {
+            println!("Firewall: ✓ Windows Firewall allows TCP port {}", info.port);
+        }
+        FirewallStatus::BlockedOrMissing => {
+            println!(
+                "\n⚠ Windows Firewall may block phone connections (timeout on smartphone)."
+            );
+            println!(
+                "  Fix in 1 click: termitide remote firewall"
+            );
+        }
+        FirewallStatus::NotApplicable => {}
+    }
+    if background {
+        if let Some(pid) = info.pid {
+            println!("\nRunning in background (PID {pid}). Terminal is free!");
+        } else {
+            println!("\nRunning in background. Terminal is free!");
+        }
+        println!("Stop with: termitide remote stop  (or termitide kill)");
+    } else {
+        println!("\nRunning in foreground. Press Ctrl+C to stop.");
+    }
+}
 
-    tokio::signal::ctrl_c().await?;
-    handle.stop();
-    println!("\nPhone Remote server stopped.");
+/// Start Phone Remote from CLI (`termitide remote` — detached background by default).
+pub async fn run_cli_start(
+    config: Config,
+    quality: AudioQuality,
+    bind: &str,
+    port: u16,
+    host: Option<&str>,
+    no_auth: bool,
+    foreground: bool,
+) -> Result<()> {
+    if foreground {
+        let mut handle =
+            start_background_with_host(config, quality, bind, port, host, no_auth).await?;
+        print_remote_banner(&handle.info, false);
+        tokio::signal::ctrl_c().await?;
+        handle.stop();
+        println!("\nPhone Remote server stopped.");
+        return Ok(());
+    }
+
+    let info = ensure_background_daemon(bind, port, host, no_auth).await?;
+    print_remote_banner(&info, true);
+    Ok(())
+}
+
+/// Print status & QR code of the running background Phone Remote daemon.
+pub async fn run_cli_status() -> Result<()> {
+    if let Some(info) = get_running_daemon().await {
+        print_remote_banner(&info, true);
+    } else {
+        println!("Phone Remote server is not running.");
+        println!("Start it with: termitide remote");
+    }
+    Ok(())
+}
+
+/// Stop the background Phone Remote daemon.
+pub async fn run_cli_stop() -> Result<()> {
+    if stop_background_daemon().await? {
+        println!("Phone Remote server stopped.");
+    } else {
+        println!("Phone Remote server was not running.");
+    }
+    Ok(())
+}
+
+/// Configure OS firewall to allow incoming smartphone connections on the Phone Remote port.
+pub fn run_cli_firewall(port: u16) -> Result<()> {
+    let msg = allow_firewall(port)?;
+    println!("{msg}");
     Ok(())
 }
 
@@ -231,7 +958,11 @@ pub async fn run_cli(
 // Minimal Async HTTP/1.1 Server
 // ============================================================================
 
-async fn handle_http_connection(mut stream: TcpStream, state: Arc<RemoteState>) -> Result<()> {
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<RemoteState>,
+) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -285,6 +1016,17 @@ async fn handle_http_connection(mut stream: TcpStream, state: Arc<RemoteState>) 
         .unwrap_or((raw_target, ""));
     let query_params = parse_query_string(query_str);
 
+    // Lightweight health ping (used by CLI/TUI to check if the background daemon is alive).
+    if method == "GET" && path == "/api/ping" {
+        write_json(
+            &mut stream,
+            200,
+            &json!({ "ok": true, "pid": std::process::id() }),
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Serve main HTML UI without requiring header auth (token is embedded in URL query).
     if method == "GET" && (path == "/" || path == "/index.html") {
         write_http(
@@ -297,7 +1039,16 @@ async fn handle_http_connection(mut stream: TcpStream, state: Arc<RemoteState>) 
         return Ok(());
     }
 
-    // Authenticate all `/api/*` requests.
+    // Loopback-only graceful shutdown endpoint (used by `termitide remote stop` & TUI).
+    if method == "POST" && path == "/api/shutdown" && peer.ip().is_loopback() {
+        write_json(&mut stream, 200, &json!({ "ok": true })).await?;
+        if let Some(tx) = state.shutdown_tx.lock().await.take() {
+            let _ = tx.send(());
+        }
+        return Ok(());
+    }
+
+    // Authenticate all other `/api/*` requests.
     if let Some(expected) = &state.token {
         let provided = headers
             .get("x-remote-token")
@@ -795,5 +1546,34 @@ mod tests {
         let t1 = generate_token();
         assert_eq!(t1.len(), 12);
         assert!(t1.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn prioritizes_wifi_lan_ip_over_wsl_and_vpn_in_ipconfig() {
+        let sample = "\
+Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
+   IPv4 Address. . . . . . . . . . . : 172.24.160.1(Preferred)
+
+Unknown adapter Tailscale:
+   IPv4 Address. . . . . . . . . . . : 100.88.12.5(Preferred)
+
+Adaptador de Rede sem Fio Wi-Fi:
+   Endereço IPv4. . . . . . . .  . . . . . . . : 192.168.15.23(Preferencial)
+";
+        let ips = parse_ipconfig_ipv4(sample);
+        assert_eq!(ips[0], "192.168.15.23");
+        assert!(ips.contains(&"172.24.160.1".to_string()));
+        assert!(ips.contains(&"100.88.12.5".to_string()));
+    }
+
+    #[test]
+    fn prioritizes_wlan_over_docker_in_linux_ip_addr() {
+        let sample = "\
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+2: wlan0      inet 192.168.1.42/24 brd 192.168.1.255 scope global dynamic wlan0
+";
+        let ips = parse_linux_ip_addr(sample);
+        assert_eq!(ips[0], "192.168.1.42");
+        assert_eq!(ips[1], "172.17.0.1");
     }
 }

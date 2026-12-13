@@ -18,7 +18,8 @@ mod updater;
 use clap::Parser;
 use cli::{
     ArtistCommand, AuthCommand, Cli, Command, FavoritesCommand, LastfmCommand, MixCommand,
-    PathCommand, PlayerCommand, PlaylistCommand, QueueCommand, RadioCommand, ToggleState,
+    PathCommand, PlayerCommand, PlaylistCommand, QueueCommand, RadioCommand, RemoteCommand,
+    ToggleState,
 };
 use error::CliError;
 use tui::app::Screen;
@@ -266,11 +267,55 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             PathCommand::Status => commands::system::path_status(json)?,
         },
         Command::Remote {
+            command,
             port,
             bind,
+            host,
+            no_auth,
+            foreground,
+        } => match command {
+            None => {
+                remote::run_cli_start(
+                    config,
+                    quality,
+                    &bind,
+                    port,
+                    host.as_deref(),
+                    no_auth,
+                    foreground,
+                )
+                .await?;
+            }
+            Some(RemoteCommand::Start {
+                port,
+                bind,
+                host,
+                no_auth,
+                foreground,
+            }) => {
+                remote::run_cli_start(
+                    config,
+                    quality,
+                    &bind,
+                    port,
+                    host.as_deref(),
+                    no_auth,
+                    foreground,
+                )
+                .await?;
+            }
+            Some(RemoteCommand::Status) => remote::run_cli_status().await?,
+            Some(RemoteCommand::Stop) => remote::run_cli_stop().await?,
+            Some(RemoteCommand::Firewall { port }) => remote::run_cli_firewall(port)?,
+        },
+        Command::RemoteDaemon {
+            port,
+            bind,
+            host,
             no_auth,
         } => {
-            remote::run_cli(config, quality, &bind, port, no_auth).await?;
+            remote::run_daemon_forever(config, quality, &bind, port, host.as_deref(), no_auth)
+                .await?;
         }
         Command::Kill => commands::player::kill(json)?,
         Command::Update { check, force } => commands::system::update(check, force, json).await?,

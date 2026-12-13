@@ -565,6 +565,7 @@ pub fn kill_all_processes() -> KillSummary {
     }
 
     cleanup_runtime_files();
+    crate::remote::cleanup_state_file();
     summary
 }
 

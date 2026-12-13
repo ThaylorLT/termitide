@@ -122,13 +122,34 @@ pub enum Command {
     },
     /// Start the Phone Web Remote server and print a scannable QR code
     Remote {
+        /// Optional action: start (default), status, stop, or firewall
+        #[command(subcommand)]
+        command: Option<RemoteCommand>,
         /// Port to listen on (default: 8742)
         #[arg(long, default_value = "8742")]
         port: u16,
         /// Network interface to bind to (default: 0.0.0.0 for LAN access)
         #[arg(long, default_value = "0.0.0.0")]
         bind: String,
+        /// Override the LAN IP address encoded in the QR code (useful with VPNs/multiple NICs)
+        #[arg(long)]
+        host: Option<String>,
         /// Disable pairing token authentication on the LAN
+        #[arg(long)]
+        no_auth: bool,
+        /// Run in foreground instead of detaching into the background
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Internal detached Phone Remote HTTP daemon
+    #[command(name = "__remote-daemon", hide = true)]
+    RemoteDaemon {
+        #[arg(long, default_value = "8742")]
+        port: u16,
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         no_auth: bool,
     },
@@ -143,6 +164,32 @@ pub enum Command {
         /// Reinstall the latest release even if already on the same version
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RemoteCommand {
+    /// Start the Phone Remote server in the background and print the QR code (default)
+    Start {
+        #[arg(long, default_value = "8742")]
+        port: u16,
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        no_auth: bool,
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Show the running Phone Remote QR code, URL, and firewall status
+    Status,
+    /// Stop the background Phone Remote server
+    Stop,
+    /// Allow incoming smartphone connections through the Windows Firewall (1-click UAC)
+    Firewall {
+        #[arg(long, default_value = "8742")]
+        port: u16,
     },
 }
 

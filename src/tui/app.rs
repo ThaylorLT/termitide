@@ -216,7 +216,9 @@ pub enum BgEvent {
     LastFmLoginFinished(Result<LastFmSession, String>),
     LastFmSynced(Result<String, String>),
     UpdateFinished(Result<String, String>),
-    RemoteStarted(Result<crate::remote::RemoteHandle, String>),
+    RemoteStarted(Result<crate::remote::RemoteServerInfo, String>),
+    RemoteStopped(Result<bool, String>),
+    RemoteFirewallResult(Result<String, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -291,8 +293,8 @@ pub struct App {
     pub keybind_selected: usize,
     pub keybind_capturing: bool,
 
-    // Phone Web Remote state
-    pub remote_handle: Option<crate::remote::RemoteHandle>,
+    // Phone Web Remote state (detached background daemon)
+    pub remote_info: Option<crate::remote::RemoteServerInfo>,
     pub remote_starting: bool,
 
     // Auth, Last.fm & System state
@@ -406,7 +408,7 @@ impl App {
             keybinds,
             keybind_selected: 0,
             keybind_capturing: false,
-            remote_handle: None,
+            remote_info: None,
             remote_starting: false,
             auth: stored_auth,
             device_login: DeviceLoginState::Idle,
@@ -934,16 +936,34 @@ impl App {
             BgEvent::RemoteStarted(res) => {
                 self.remote_starting = false;
                 match res {
-                    Ok(handle) => {
-                        let url = handle.info.url.clone();
-                        self.remote_handle = Some(handle);
-                        self.set_info(format!("Phone Remote active: {url}"));
+                    Ok(info) => {
+                        let url = info.url.clone();
+                        self.remote_info = Some(info);
+                        self.set_info(format!("Phone Remote active in background: {url}"));
                     }
                     Err(e) => {
                         self.set_error(format!("Could not start Phone Remote: {e}"));
                     }
                 }
             }
+            BgEvent::RemoteStopped(res) => {
+                self.remote_starting = false;
+                self.remote_info = None;
+                match res {
+                    Ok(true) => self.set_info("Phone Remote server stopped."),
+                    Ok(false) => self.set_info("Phone Remote server was not running."),
+                    Err(e) => self.set_error(format!("Stop Phone Remote failed: {e}")),
+                }
+            }
+            BgEvent::RemoteFirewallResult(res) => match res {
+                Ok(msg) => {
+                    if let Some(info) = self.remote_info.as_mut() {
+                        info.firewall = crate::remote::check_firewall(info.port);
+                    }
+                    self.set_info(msg);
+                }
+                Err(e) => self.set_error(e),
+            },
         }
     }
 
@@ -1062,8 +1082,8 @@ impl App {
                 self.keybind_capturing = false;
             }
             Screen::Remote => {
-                if self.remote_handle.is_none() && !self.remote_starting {
-                    self.spawn_start_remote();
+                if self.remote_info.is_none() && !self.remote_starting {
+                    self.spawn_start_remote(false);
                 }
             }
             Screen::MainMenu => {}
@@ -1134,36 +1154,79 @@ impl App {
         match key.code {
             KeyCode::Esc => self.screen = Screen::MainMenu,
             KeyCode::Enter | KeyCode::Char('s') => {
-                if let Some(mut handle) = self.remote_handle.take() {
-                    handle.stop();
-                    self.set_info("Phone Remote server stopped.");
+                if self.remote_info.is_some() {
+                    self.remote_starting = true;
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let res = crate::remote::stop_background_daemon()
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(BgEvent::RemoteStopped(res));
+                    });
                 } else if !self.remote_starting {
-                    self.spawn_start_remote();
+                    self.spawn_start_remote(false);
                 }
             }
             KeyCode::Char('r') => {
-                if let Some(mut handle) = self.remote_handle.take() {
-                    handle.stop();
-                }
                 if !self.remote_starting {
-                    self.spawn_start_remote();
+                    self.spawn_start_remote(true);
                 }
+            }
+            KeyCode::Char('i') => {
+                if let Some(info) = &self.remote_info {
+                    if info.all_ips.len() > 1 {
+                        let cur_idx = info
+                            .all_ips
+                            .iter()
+                            .position(|ip| ip == &info.lan_ip)
+                            .unwrap_or(0);
+                        let next_ip = info.all_ips[(cur_idx + 1) % info.all_ips.len()].clone();
+                        match info.with_ip(&next_ip) {
+                            Ok(updated) => {
+                                let url = updated.url.clone();
+                                self.remote_info = Some(updated);
+                                self.set_info(format!("Switched QR IP to {next_ip}: {url}"));
+                            }
+                            Err(e) => self.set_error(format!("QR update failed: {e}")),
+                        }
+                    } else {
+                        self.set_info("Only one LAN IP address detected on this computer.");
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                let port = self
+                    .remote_info
+                    .as_ref()
+                    .map(|i| i.port)
+                    .unwrap_or(crate::remote::DEFAULT_REMOTE_PORT);
+                self.set_info(format!(
+                    "Requesting firewall rule for TCP port {port} (accept UAC prompt if shown)…"
+                ));
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || crate::remote::allow_firewall(port))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(BgEvent::RemoteFirewallResult(res));
+                });
             }
             _ => {}
         }
     }
 
-    fn spawn_start_remote(&mut self) {
+    fn spawn_start_remote(&mut self, force_restart: bool) {
         self.remote_starting = true;
-        let config = self.config.clone();
-        let quality = self.quality;
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let res = crate::remote::start_background(
-                config,
-                quality,
+            if force_restart {
+                let _ = crate::remote::stop_background_daemon().await;
+            }
+            let res = crate::remote::ensure_background_daemon(
                 "0.0.0.0",
                 crate::remote::DEFAULT_REMOTE_PORT,
+                None,
                 false,
             )
             .await

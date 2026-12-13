@@ -984,7 +984,7 @@ mod tests {
         assert!(stopped_screen.contains("Phone Remote (QR)"));
         assert!(stopped_screen.contains("currently stopped"));
 
-        let handle = crate::remote::start_background(
+        let mut handle = crate::remote::start_background(
             Config::default(),
             AudioQuality::Lossless,
             "127.0.0.1",
@@ -994,16 +994,14 @@ mod tests {
         .await
         .expect("start remote on ephemeral port");
         let url = handle.info.url.clone();
-        app.remote_handle = Some(handle);
+        app.remote_info = Some(handle.info.clone());
 
         let running_screen = render_to_string(&app, 120, 34);
         assert!(running_screen.contains("SERVER RUNNING"));
         assert!(running_screen.contains(&url));
         assert!(running_screen.contains('█') || running_screen.contains('▀') || running_screen.contains('▄'));
 
-        if let Some(mut h) = app.remote_handle.take() {
-            h.stop();
-        }
+        handle.stop();
     }
 }
 
