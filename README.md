@@ -68,7 +68,7 @@ Download the latest pre-built binary for Linux (`x86_64`) or Windows (`x86_64`) 
 
 ### Linux
 ```sh
-tar -xzf termitide-v0.5.3-linux-x86_64.tar.gz
+tar -xzf termitide-v0.5.4-linux-x86_64.tar.gz
 chmod +x termitide
 ./termitide path add        # Optional: installs binary to ~/.local/bin/termitide & adds ~/.local/bin to PATH
 ./termitide auth login      # OAuth2 device flow (opens your browser)
@@ -78,7 +78,7 @@ chmod +x termitide
 
 ### Windows (PowerShell / Windows Terminal)
 ```powershell
-Expand-Archive termitide-v0.5.3-windows-x86_64.zip -DestinationPath .\termitide
+Expand-Archive termitide-v0.5.4-windows-x86_64.zip -DestinationPath .\termitide
 cd .\termitide
 .\termitide.exe path add       # Optional: installs to %LOCALAPPDATA%\Programs\termitide\termitide.exe & adds it to User PATH (run `termitide` without `.exe` from any folder)
 .\termitide.exe auth login     # OAuth2 device flow (opens your browser)
@@ -145,7 +145,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | Account | `c` / `s` / `v` / `y` / `u` | Connect Last.fm (1-click) / Toggle scrobbling / Loved sync / Sync now / Disconnect |
 | Account | `p` / `k` / `U` / `Shift+K` | PATH install / Keybindings / Self-update / Kill all background processes |
 | Keybindings | `Enter` / `r` / `Shift+R` | Rebind selected action / Reset selected / Reset all (saved in `keybindings.json`, persists across updates) |
-| Phone Remote | `Enter` / `s` / `r` | Start or stop phone remote server / Regenerate QR pairing token |
+| Phone Remote | `Enter` / `s` / `r` / `i` / `f` | Start or stop background daemon / New QR token / Switch network device / Allow in OS firewall |
 
 ---
 
@@ -156,7 +156,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 termitide path add           # Install binary as `termitide` into ~/.local/bin (Linux) or %LOCALAPPDATA%\Programs\termitide\termitide.exe (Windows) & add to PATH
 termitide path status        # Check whether termitide is installed and active in PATH
 termitide path remove        # Remove installed binary and PATH entry
-termitide remote             # Start Phone Web Remote server & print scannable QR code (--port 8742 --bind 0.0.0.0)
+termitide remote             # Start Phone Web Remote daemon in background & print scannable QR code (also `status | stop | firewall`)
 termitide kill               # Stop & forcefully kill all background termitide processes (also `termitide player kill`)
 termitide update --check     # Check if a newer GitHub Release is available
 termitide update             # Download, verify SHA-256, and update in place
