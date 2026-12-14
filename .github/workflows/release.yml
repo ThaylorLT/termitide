@@ -129,11 +129,11 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **Phone Web Remote (TUI-Styled UI + QR Code)**: Redesigned mobile web interface matching Termitide's crisp monospace terminal UI (\`Now Playing\`, \`Play Progression\`, \`Controls & Volume\`, \`⏭ Next Up\`, \`Queue\`, \`Search\`, and \`Synced Lyrics\`), running as a detached background daemon with named network device switching (\`[i]\`) and 1-click Windows/Linux firewall allow (\`[f]\` / \`termitide remote firewall\`).
+          - **System Tray Icon (Windows & Linux)**: Background audio daemon now shows a Termitide tray icon with quick controls for **Play / Pause**, **Next**, **Previous**, and **Close App** (cleanly kills all background \`termitide\` processes).
+          - **Phone Web Remote (TUI-Styled UI + QR Code)**: Mobile web interface matching Termitide's crisp monospace terminal UI (\`Now Playing\`, \`Play Progression\`, \`Controls & Volume\`, \`⏭ Next Up\`, \`Queue\`, \`Search\`, and \`Synced Lyrics\`), running as a detached background daemon with named network device switching (\`[i]\`) and 1-click Windows/Linux firewall allow (\`[f]\` / \`termitide remote firewall\`).
           - **Next Up Preview in TUI Player Window**: Shows the upcoming track in the queue right inside the Player Window.
           - **User Playlists Search Fix**: Fixed TIDAL user-created playlist search with \`supportsUserData=true\`, paginated fallbacks, and personal library matching.
-          - **Persistent TUI Keybindings Rebind Menu**: Customize any of 19 shortcuts in Main Menu \`[8] Keybindings\` — saved in \`keybindings.json\` so custom binds survive updates.
-          - **1-Click Last.fm Connection & Windows Global Media Keys**: Built-in Last.fm scrobbling/loved-track sync without manual API key setup, hardware media keys on Windows, and \`termitide kill\` (\`Shift+K\`).
+          - **Persistent TUI Keybindings & 1-Click Last.fm**: Customize any of 19 shortcuts in Main Menu \`[8] Keybindings\` (persists across updates), built-in Last.fm scrobbling/loved-track sync, Windows global media keys, and \`termitide kill\` (\`Shift+K\`).
 
           ### Downloads
           | Platform | Archive | Standalone Binary |
