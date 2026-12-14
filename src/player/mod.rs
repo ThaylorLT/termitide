@@ -3,6 +3,7 @@ pub mod engine;
 pub mod ipc;
 pub mod mediakeys;
 pub mod queue;
+pub mod systray;
 
 use crate::api;
 use crate::cli::PlayArgs;

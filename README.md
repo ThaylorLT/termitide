@@ -43,6 +43,8 @@ with **built-in native audio playback**, **Last.fm scrobbling & sync**, **TIDAL 
 - **Phone Web Remote with QR Code** (Main Menu `[9]` or `termitide remote`):
   - Starts a lightweight local web server on your LAN with a scannable terminal QR code and pairing token
   - Control playback, seek, volume, shuffle, like, Track Radio, Next Up, Queue, Search, and Synced Lyrics directly from your phone browser (no app install required)
+- **System Tray Icon (Windows & Linux)**:
+  - The background audio daemon displays a Termitide tray icon with quick controls for **Play / Pause**, **Next**, **Previous**, and **Close App** (kills all background `termitide` processes cleanly)
 - **Interactive Playlist Manager** (Main Menu `[2]` or `termitide tui --playlists`):
   - Browse all your playlists & inspect tracks (with `♥` liked indicators)
   - Create playlists (`c`), edit title/description (`e`), delete playlists (`Shift+D`)

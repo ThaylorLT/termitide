@@ -743,6 +743,10 @@ pub async fn run_daemon(config: Config) -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<DaemonRequest>();
     let _media_listener = crate::player::mediakeys::MediaKeyListener::start(media_tx);
+    let (tray_tx, mut tray_rx) =
+        mpsc::unbounded_channel::<crate::player::systray::TrayAction>();
+    let _systray = crate::player::systray::SystrayHandle::start(tray_tx);
+    let mut kill_all_on_exit = false;
 
     // Track-completion auto-advance & Last.fm scrobble watcher.
     let watcher_state = Arc::clone(&state);
@@ -768,6 +772,17 @@ pub async fn run_daemon(config: Config) -> Result<()> {
             Some(media_req) = media_rx.recv() => {
                 let _ = process_request(media_req, &state, &shutdown_tx).await;
             }
+            Some(tray_action) = tray_rx.recv() => {
+                match tray_action {
+                    crate::player::systray::TrayAction::Request(req) => {
+                        let _ = process_request(req, &state, &shutdown_tx).await;
+                    }
+                    crate::player::systray::TrayAction::CloseApp => {
+                        kill_all_on_exit = true;
+                        break;
+                    }
+                }
+            }
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 let conn_state = Arc::clone(&state);
@@ -779,9 +794,14 @@ pub async fn run_daemon(config: Config) -> Result<()> {
         }
     }
 
+    drop(_systray);
     drop(_media_listener);
     audio.shutdown();
     cleanup_runtime_files();
+    if kill_all_on_exit {
+        crate::remote::cleanup_state_file();
+        let _ = tokio::task::spawn_blocking(crate::player::ipc::kill_all_processes).await;
+    }
     Ok(())
 }
 
