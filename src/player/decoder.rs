@@ -48,12 +48,14 @@ impl<R: Read + Seek + Send + Sync> Seek for SizedMediaSource<R> {
 }
 
 /// Pure-Rust streaming audio decoder backed by Symphonia (FLAC, AAC/MP4, MP3, Vorbis, WAV).
+/// Outputs 32-bit float (`f32`) PCM so 24-bit HiRes FLAC streams preserve full dynamic range.
 pub struct SymphoniaSource {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
     spec: SignalSpec,
-    buffer: SampleBuffer<i16>,
+    bits_per_sample: Option<u32>,
+    buffer: SampleBuffer<f32>,
     sample_idx: usize,
     total_duration: Option<Duration>,
     time_base: Option<TimeBase>,
@@ -97,6 +99,7 @@ impl SymphoniaSource {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
+        let bits_per_sample = codec_params.bits_per_sample;
         let time_base = codec_params.time_base;
         let total_duration = time_base.zip(codec_params.n_frames).map(|(tb, frames)| {
             let t = tb.calc_time(frames);
@@ -115,6 +118,7 @@ impl SymphoniaSource {
             decoder,
             track_id,
             spec,
+            bits_per_sample,
             buffer,
             sample_idx: 0,
             total_duration,
@@ -128,6 +132,10 @@ impl SymphoniaSource {
 
     pub fn sample_rate(&self) -> u32 {
         self.spec.rate
+    }
+
+    pub fn bits_per_sample(&self) -> Option<u32> {
+        self.bits_per_sample
     }
 
     pub fn total_duration(&self) -> Option<Duration> {
@@ -210,7 +218,7 @@ fn decode_first_packet(
     format: &mut dyn FormatReader,
     decoder: &mut dyn Decoder,
     track_id: u32,
-) -> Result<(SignalSpec, SampleBuffer<i16>)> {
+) -> Result<(SignalSpec, SampleBuffer<f32>)> {
     let mut decode_errors = 0usize;
     loop {
         let packet = match format.next_packet() {
@@ -232,7 +240,7 @@ fn decode_first_packet(
                     continue;
                 }
                 let spec = *decoded.spec();
-                let mut buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+                let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
                 buffer.copy_interleaved_ref(decoded);
                 return Ok((spec, buffer));
             }
@@ -251,7 +259,7 @@ fn decode_first_packet(
 }
 
 impl Iterator for SymphoniaSource {
-    type Item = i16;
+    type Item = f32;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {

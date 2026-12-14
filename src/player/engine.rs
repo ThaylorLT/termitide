@@ -35,7 +35,7 @@ mod backend {
     enum AudioCmd {
         StartDecoded {
             generation: u64,
-            source: Box<dyn Source<Item = i16> + Send>,
+            source: Box<dyn Source<Item = f32> + Send>,
             start_paused: bool,
             volume: u8,
         },
@@ -249,7 +249,7 @@ mod backend {
             ext_hint: Option<&'static str>,
             start_paused: bool,
             volume: u8,
-        ) -> Result<()>
+        ) -> Result<(Option<u32>, u32)>
         where
             R: Read + Seek + Send + Sync + 'static,
         {
@@ -266,13 +266,15 @@ mod backend {
                     return Err(anyhow!("decoder error: {msg}"));
                 }
             };
+            let bits = source.bits_per_sample();
+            let rate = source.sample_rate();
             let _ = self.cmd_tx.send(AudioCmd::StartDecoded {
                 generation,
                 source: Box::new(source),
                 start_paused,
                 volume,
             });
-            Ok(())
+            Ok((bits, rate))
         }
 
         pub fn pause(&self) {
@@ -334,6 +336,8 @@ struct DaemonState {
     consecutive_errors: usize,
     last_error: Option<String>,
     scrobbler: Option<ScrobbleTracker>,
+    bit_depth: Option<u32>,
+    sample_rate: Option<u32>,
 }
 
 impl DaemonState {
@@ -345,7 +349,7 @@ impl DaemonState {
             unshuffled_queue: None,
             shuffle: false,
             current_index: None,
-            quality: AudioQuality::Lossless,
+            quality: AudioQuality::HiResLossless,
             volume: 100,
             paused: true,
             buffering: false,
@@ -353,6 +357,8 @@ impl DaemonState {
             consecutive_errors: 0,
             last_error: None,
             scrobbler: None,
+            bit_depth: None,
+            sample_rate: None,
         }
     }
 
@@ -425,6 +431,8 @@ impl DaemonState {
             lastfm_enabled,
             lastfm_scrobbled: self.scrobbler.as_ref().map(|t| t.scrobbled).unwrap_or(false),
             lastfm_pending: lastfm::pending_count(),
+            bit_depth: self.bit_depth,
+            sample_rate: self.sample_rate,
         }
     }
 }
@@ -486,6 +494,8 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
                 s.paused = true;
                 s.buffering = false;
                 s.scrobbler = None;
+                s.bit_depth = None;
+                s.sample_rate = None;
                 s.audio.stop_track();
                 return;
             };
@@ -496,6 +506,8 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
             s.buffering = true;
             s.last_error = None;
             s.scrobbler = None;
+            s.bit_depth = None;
+            s.sample_rate = None;
             s.audio.set_generation(generation);
             (
                 generation,
@@ -591,6 +603,131 @@ async fn download_audio_bytes(
     Ok(Some(buf))
 }
 
+async fn download_dash_audio_bytes(
+    init_url: &str,
+    segment_urls: &[String],
+    generation: u64,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<Option<Vec<u8>>> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .user_agent(concat!("termitide/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("creating DASH HTTP client")?;
+
+    // 1. Download fMP4 initialization segment (`ftyp` + `moov` with FLAC/AAC config).
+    let init_bytes = http
+        .get(init_url)
+        .send()
+        .await
+        .context("requesting DASH init segment")?
+        .error_for_status()
+        .context("DASH init segment returned error status")?
+        .bytes()
+        .await
+        .context("reading DASH init segment")?;
+
+    if state.lock().await.generation != generation {
+        return Ok(None);
+    }
+
+    let mut combined = Vec::with_capacity(init_bytes.len() + segment_urls.len() * 256 * 1024);
+    combined.extend_from_slice(&init_bytes);
+
+    // 2. Download media segments (`moof` + `mdat`) in concurrent batches of 6,
+    //    preserving exact segment order and checking for skip/cancel between batches.
+    const BATCH_SIZE: usize = 6;
+    for chunk in segment_urls.chunks(BATCH_SIZE) {
+        if state.lock().await.generation != generation {
+            return Ok(None);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, seg_url) in chunk.iter().enumerate() {
+            let client = http.clone();
+            let url = seg_url.clone();
+            join_set.spawn(async move {
+                let bytes = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .with_context(|| format!("requesting DASH segment {idx}"))?
+                    .error_for_status()
+                    .with_context(|| format!("DASH segment {idx} returned error status"))?
+                    .bytes()
+                    .await
+                    .with_context(|| format!("reading DASH segment {idx}"))?
+                    .to_vec();
+                Ok::<(usize, Vec<u8>), anyhow::Error>((idx, bytes))
+            });
+        }
+
+        let mut ordered: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, bytes) = joined.context("DASH segment worker panicked")??;
+            ordered[idx] = Some(bytes);
+        }
+
+        if state.lock().await.generation != generation {
+            return Ok(None);
+        }
+
+        for seg in ordered.into_iter().flatten() {
+            combined.extend_from_slice(&seg);
+        }
+    }
+
+    if combined.is_empty() {
+        anyhow::bail!("TIDAL DASH manifest produced an empty audio stream");
+    }
+    Ok(Some(combined))
+}
+
+async fn start_decoded_bytes(
+    bytes: Vec<u8>,
+    ext_hint: Option<&'static str>,
+    manifest_bits: Option<u32>,
+    manifest_rate: Option<u32>,
+    generation: u64,
+    state: &Arc<Mutex<DaemonState>>,
+    audio: &Arc<backend::AudioHandle>,
+) -> Result<()> {
+    let byte_len = Some(bytes.len() as u64);
+    let (start_paused, volume, stale) = {
+        let s = state.lock().await;
+        (s.paused, s.volume, s.generation != generation)
+    };
+    if stale {
+        return Ok(());
+    }
+
+    let audio_clone = Arc::clone(audio);
+    let (decoded_bits, decoded_rate) = tokio::task::spawn_blocking(move || {
+        let cursor = std::io::Cursor::new(bytes);
+        audio_clone.start_reader(
+            generation,
+            cursor,
+            byte_len,
+            ext_hint,
+            start_paused,
+            volume,
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("decode worker error: {e}"))??;
+
+    let mut s = state.lock().await;
+    if s.generation == generation {
+        s.bit_depth = decoded_bits.or(manifest_bits);
+        s.sample_rate = if decoded_rate > 0 {
+            Some(decoded_rate)
+        } else {
+            manifest_rate
+        };
+    }
+    Ok(())
+}
+
 async fn resolve_and_decode(
     config: &Config,
     track_id: u64,
@@ -616,6 +753,105 @@ async fn resolve_and_decode(
 
     let mut last_err = None;
     for q in candidates {
+        // 1. Primary path: `/tracks/{id}/playbackinfopostpaywall` supports BOTH
+        //    MPEG-DASH HiRes FLAC (up to 24-bit / 192 kHz) and direct BTS FLAC/AAC.
+        match client.track_dash_playback_info(track_id, q).await {
+            Ok(info) => {
+                let manifest_bits = (info.bit_depth > 0).then_some(info.bit_depth);
+                let manifest_rate = (info.sample_rate > 0).then_some(info.sample_rate);
+                match info
+                    .unpack_manifest()
+                    .map_err(|e| anyhow!("decoding base64 playback manifest: {e}"))
+                    .and_then(|txt| {
+                        crate::player::dash::parse_manifest(&info.manifest_mime_type, &txt)
+                    }) {
+                    Ok(crate::player::dash::ParsedManifest::DashSegments {
+                        init_url,
+                        segment_urls,
+                        sample_rate,
+                        ..
+                    }) => {
+                        match download_dash_audio_bytes(&init_url, &segment_urls, generation, state)
+                            .await
+                        {
+                            Ok(Some(bytes)) => {
+                                let ext = decoder::detect_extension_hint(&init_url, &bytes)
+                                    .or(Some("mp4"));
+                                match start_decoded_bytes(
+                                    bytes,
+                                    ext,
+                                    manifest_bits,
+                                    manifest_rate.or(sample_rate),
+                                    generation,
+                                    state,
+                                    &audio,
+                                )
+                                .await
+                                {
+                                    Ok(()) => return Ok(()),
+                                    Err(e) => {
+                                        log_daemon_error(&format!(
+                                            "track={track_id} quality={q:?} dash decode err={e:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(None) => return Ok(()),
+                            Err(e) => {
+                                log_daemon_error(&format!(
+                                    "track={track_id} quality={q:?} dash download err={e:#}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(crate::player::dash::ParsedManifest::DirectUrls { urls, .. }) => {
+                        if let Some(primary_url) = urls.first() {
+                            match download_audio_bytes(primary_url, generation, state).await {
+                                Ok(Some(bytes)) => {
+                                    let ext = decoder::detect_extension_hint(primary_url, &bytes);
+                                    match start_decoded_bytes(
+                                        bytes,
+                                        ext,
+                                        manifest_bits,
+                                        manifest_rate,
+                                        generation,
+                                        state,
+                                        &audio,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => return Ok(()),
+                                        Err(e) => {
+                                            log_daemon_error(&format!(
+                                                "track={track_id} quality={q:?} bts decode err={e:#}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(None) => return Ok(()),
+                                Err(e) => {
+                                    log_daemon_error(&format!(
+                                        "track={track_id} quality={q:?} bts download err={e:#}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log_daemon_error(&format!(
+                            "track={track_id} quality={q:?} manifest_err={e:#}"
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                log_daemon_error(&format!(
+                    "track={track_id} quality={q:?} playbackinfo_err={e}"
+                ));
+            }
+        }
+
+        // 2. Fallback path: legacy `/tracks/{id}/urlpostpaywall` direct URL.
         match client.track_stream(track_id, q).await {
             Ok(track_stream) => {
                 let Some(primary_url) = track_stream.primary_url().map(str::to_string) else {
@@ -625,39 +861,17 @@ async fn resolve_and_decode(
 
                 let bytes = match download_audio_bytes(&primary_url, generation, state).await {
                     Ok(Some(b)) => b,
-                    Ok(None) => return Ok(()), // cancelled by newer play/skip
+                    Ok(None) => return Ok(()),
                     Err(e) => {
                         last_err = Some(e);
                         continue;
                     }
                 };
 
-                let byte_len = Some(bytes.len() as u64);
                 let ext_hint = decoder::detect_extension_hint(&primary_url, &bytes);
-                let (start_paused, volume, stale) = {
-                    let s = state.lock().await;
-                    (s.paused, s.volume, s.generation != generation)
-                };
-                if stale {
-                    return Ok(());
-                }
-
-                let audio_clone = Arc::clone(&audio);
-                let decode_res = tokio::task::spawn_blocking(move || {
-                    let cursor = std::io::Cursor::new(bytes);
-                    audio_clone.start_reader(
-                        generation,
-                        cursor,
-                        byte_len,
-                        ext_hint,
-                        start_paused,
-                        volume,
-                    )
-                })
-                .await
-                .map_err(|e| anyhow!("decode worker error: {e}"))?;
-
-                match decode_res {
+                match start_decoded_bytes(bytes, ext_hint, None, None, generation, state, &audio)
+                    .await
+                {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         log_daemon_error(&format!(

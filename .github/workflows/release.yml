@@ -129,7 +129,8 @@ jobs:
           Self-contained Linux & Windows CLI + interactive Terminal UI for TIDAL with built-in native audio playback (no \`mpv\` or external player required).
 
           ### Highlights
-          - **System Tray Icon (Windows & Linux)**: Background audio daemon now shows a Termitide tray icon with quick controls for **Play / Pause**, **Next**, **Previous**, and **Close App** (cleanly kills all background \`termitide\` processes).
+          - **True 24-bit / 192 kHz HiRes FLAC (MPEG-DASH + 32-bit Float PCM)**: Added pure-Rust TIDAL MPEG-DASH (\`/playbackinfopostpaywall\`) manifest parsing & batched fMP4 segment streaming, upgraded the Symphonia/rodio audio pipeline from 16-bit to 32-bit float PCM (\`f32\`) to preserve full 24-bit dynamic range, defaulted audio quality to \`max\` (HiRes FLAC with graceful fallback), and surfaced live decoded stream badges (e.g. \`✦ 24-BIT / 192 kHz\` / \`16-BIT / 44.1 kHz\`) in both the TUI Player and Phone Web Remote.
+          - **System Tray Icon (Windows & Linux)**: Background audio daemon shows a Termitide tray icon with quick controls for **Play / Pause**, **Next**, **Previous**, and **Close App** (cleanly kills all background \`termitide\` processes).
           - **Phone Web Remote (TUI-Styled UI + QR Code)**: Mobile web interface matching Termitide's crisp monospace terminal UI (\`Now Playing\`, \`Play Progression\`, \`Controls & Volume\`, \`⏭ Next Up\`, \`Queue\`, \`Search\`, and \`Synced Lyrics\`), running as a detached background daemon with named network device switching (\`[i]\`) and 1-click Windows/Linux firewall allow (\`[f]\` / \`termitide remote firewall\`).
           - **Next Up Preview in TUI Player Window**: Shows the upcoming track in the queue right inside the Player Window.
           - **User Playlists Search Fix**: Fixed TIDAL user-created playlist search with \`supportsUserData=true\`, paginated fallbacks, and personal library matching.

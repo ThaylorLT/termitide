@@ -160,6 +160,28 @@ fn render_track_card(f: &mut Frame, app: &App, area: Rect) {
         track.album.clone()
     };
 
+    let format_span = if let Some(label) = app.player.stream_format_label() {
+        if app.player.is_hires() {
+            Span::styled(
+                format!(" ✦ {label} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                label,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )
+        }
+    } else {
+        Span::styled(
+            app.quality_label,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )
+    };
+
     let mut top_badges = vec![
         Span::styled(
             status_badge,
@@ -169,10 +191,7 @@ fn render_track_card(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(
-            app.quality_label,
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
+        format_span,
     ];
     if app.player.shuffle {
         top_badges.push(Span::raw("  "));

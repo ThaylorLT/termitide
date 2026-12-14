@@ -146,6 +146,8 @@
   }
   .tag.playing { background: var(--green); color: #000000; }
   .tag.paused { background: var(--yellow); color: #000000; }
+  .tag.hires { background: var(--yellow); color: #000000; }
+  .tag.format { background: transparent; border: 1px solid var(--cyan); color: var(--cyan); }
   .tag.shuffle { background: var(--magenta); color: #000000; }
   .tag.liked { background: var(--pink); color: #000000; }
   .tag.queue { background: transparent; border: 1px solid var(--border); color: var(--muted); }
@@ -586,6 +588,7 @@
         <legend> Now Playing </legend>
         <div class="tags">
           <span id="statusBadge" class="tag">IDLE</span>
+          <span id="formatBadge" class="tag format" style="display:none"></span>
           <span id="shuffleBadge" class="tag shuffle" style="display:none">⇄ SHUFFLE</span>
           <span id="likedBadge" class="tag liked" style="display:none">♥ IN LIKED SONGS</span>
           <span id="queueBadge" class="tag queue">0 / 0</span>
@@ -973,6 +976,15 @@ function renderState(s) {
     document.getElementById('trackAlbum').textContent = cur.album || '';
     playBtn.textContent = s.paused ? '▶' : '⏸';
     playBtn.classList.toggle('playing', !s.paused);
+  }
+
+  const fmtBadge = document.getElementById('formatBadge');
+  if (cur && s.format_label) {
+    fmtBadge.style.display = 'inline-block';
+    fmtBadge.className = 'tag ' + (s.is_hires ? 'hires' : 'format');
+    fmtBadge.textContent = (s.is_hires ? '✦ ' : '') + s.format_label;
+  } else {
+    fmtBadge.style.display = 'none';
   }
 
   document.getElementById('shuffleBadge').style.display = s.shuffle ? 'inline-block' : 'none';

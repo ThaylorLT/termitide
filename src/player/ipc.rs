@@ -34,6 +34,10 @@ pub struct PlayerSnapshot {
     pub lastfm_scrobbled: bool,
     #[serde(default)]
     pub lastfm_pending: usize,
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
 }
 
 impl Default for PlayerSnapshot {
@@ -52,6 +56,8 @@ impl Default for PlayerSnapshot {
             lastfm_enabled: false,
             lastfm_scrobbled: false,
             lastfm_pending: 0,
+            bit_depth: None,
+            sample_rate: None,
         }
     }
 }
@@ -63,6 +69,29 @@ impl PlayerSnapshot {
 
     pub fn next_track(&self) -> Option<&queue::QueueItem> {
         self.queue_index.and_then(|i| self.queue.get(i + 1))
+    }
+
+    /// Returns `true` when the active stream is Hi-Res (>= 24-bit or > 48 kHz).
+    pub fn is_hires(&self) -> bool {
+        self.bit_depth.is_some_and(|b| b >= 24) || self.sample_rate.is_some_and(|r| r > 48_000)
+    }
+
+    /// Human-readable active stream format (e.g. `"24-BIT / 192 kHz"` or `"16-BIT / 44.1 kHz"`).
+    pub fn stream_format_label(&self) -> Option<String> {
+        let rate_str = self.sample_rate.map(|hz| {
+            if hz % 1000 == 0 {
+                format!("{} kHz", hz / 1000)
+            } else {
+                let khz = hz as f64 / 1000.0;
+                format!("{khz:.1} kHz")
+            }
+        });
+        match (self.bit_depth, rate_str) {
+            (Some(bits), Some(rate)) => Some(format!("{bits}-BIT / {rate}")),
+            (None, Some(rate)) => Some(rate),
+            (Some(bits), None) => Some(format!("{bits}-BIT")),
+            (None, None) => None,
+        }
     }
 
     /// Progress ratio clamped in [0.0, 1.0].
@@ -382,6 +411,8 @@ pub fn poll_snapshot() -> PlayerSnapshot {
             .unwrap_or(false),
         lastfm_scrobbled: false,
         lastfm_pending: crate::lastfm::pending_count(),
+        bit_depth: None,
+        sample_rate: None,
     }
 }
 
@@ -595,6 +626,8 @@ mod tests {
             lastfm_enabled: false,
             lastfm_scrobbled: false,
             lastfm_pending: 0,
+            bit_depth: None,
+            sample_rate: None,
         };
         assert!((snap.progress_ratio() - 0.25).abs() < 1e-6);
 
@@ -603,6 +636,29 @@ mod tests {
             ..snap
         };
         assert_eq!(overflow.progress_ratio(), 1.0);
+    }
+
+    #[test]
+    fn formats_stream_specs_and_detects_hires() {
+        let mut snap = PlayerSnapshot::default();
+        assert_eq!(snap.stream_format_label(), None);
+        assert!(!snap.is_hires());
+
+        snap.bit_depth = Some(16);
+        snap.sample_rate = Some(44_100);
+        assert_eq!(
+            snap.stream_format_label().as_deref(),
+            Some("16-BIT / 44.1 kHz")
+        );
+        assert!(!snap.is_hires());
+
+        snap.bit_depth = Some(24);
+        snap.sample_rate = Some(192_000);
+        assert_eq!(
+            snap.stream_format_label().as_deref(),
+            Some("24-BIT / 192 kHz")
+        );
+        assert!(snap.is_hires());
     }
 
     #[test]

@@ -120,7 +120,7 @@ impl Config {
         if let Some(q) = cli_override {
             return q.into();
         }
-        parse_quality(self.quality.as_deref().unwrap_or("lossless"))
+        parse_quality(self.quality.as_deref().unwrap_or("max"))
     }
 
     pub fn quality_label(&self, cli_override: Option<crate::cli::Quality>) -> &'static str {
