@@ -1329,6 +1329,7 @@ async fn handle_http_connection(
                     "liked": liked,
                     "bit_depth": snap.bit_depth,
                     "sample_rate": snap.sample_rate,
+                    "codec": snap.codec,
                     "format_label": snap.stream_format_label(),
                     "is_hires": snap.is_hires(),
                 }),

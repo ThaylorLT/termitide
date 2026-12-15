@@ -715,6 +715,7 @@ mod tests {
             lastfm_pending: 0,
             bit_depth: Some(24),
             sample_rate: Some(192_000),
+            codec: Some("FLAC".into()),
         };
         app.lyrics = LyricsState::Loaded(LyricsData {
             track_id: 16025251,
@@ -728,7 +729,7 @@ mod tests {
         let liked_screen = render_to_string(&app, 110, 32);
         assert!(liked_screen.contains("Windowlicker"));
         assert!(liked_screen.contains("Aphex Twin"));
-        assert!(liked_screen.contains("24-BIT / 192 kHz"));
+        assert!(liked_screen.contains("24-BIT / 192 kHz FLAC"));
         assert!(liked_screen.contains("Next Up"));
         assert!(liked_screen.contains("Xtal"));
         assert!(liked_screen.contains("IN LIKED SONGS"));

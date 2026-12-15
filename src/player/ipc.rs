@@ -38,6 +38,8 @@ pub struct PlayerSnapshot {
     pub bit_depth: Option<u32>,
     #[serde(default)]
     pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub codec: Option<String>,
 }
 
 impl Default for PlayerSnapshot {
@@ -58,6 +60,7 @@ impl Default for PlayerSnapshot {
             lastfm_pending: 0,
             bit_depth: None,
             sample_rate: None,
+            codec: None,
         }
     }
 }
@@ -76,7 +79,8 @@ impl PlayerSnapshot {
         self.bit_depth.is_some_and(|b| b >= 24) || self.sample_rate.is_some_and(|r| r > 48_000)
     }
 
-    /// Human-readable active stream format (e.g. `"24-BIT / 192 kHz"` or `"16-BIT / 44.1 kHz"`).
+    /// Human-readable active stream format (e.g. `"24-BIT / 192 kHz FLAC"`,
+    /// `"16-BIT / 44.1 kHz FLAC"`, or `"AAC 44.1 kHz"`).
     pub fn stream_format_label(&self) -> Option<String> {
         let rate_str = self.sample_rate.map(|hz| {
             if hz % 1000 == 0 {
@@ -86,11 +90,16 @@ impl PlayerSnapshot {
                 format!("{khz:.1} kHz")
             }
         });
-        match (self.bit_depth, rate_str) {
-            (Some(bits), Some(rate)) => Some(format!("{bits}-BIT / {rate}")),
-            (None, Some(rate)) => Some(rate),
-            (Some(bits), None) => Some(format!("{bits}-BIT")),
-            (None, None) => None,
+        let codec = self.codec.as_deref().filter(|c| !c.is_empty());
+        match (self.bit_depth, rate_str, codec) {
+            (Some(bits), Some(rate), Some(c)) => Some(format!("{bits}-BIT / {rate} {c}")),
+            (Some(bits), Some(rate), None) => Some(format!("{bits}-BIT / {rate}")),
+            (None, Some(rate), Some(c)) => Some(format!("{c} {rate}")),
+            (None, Some(rate), None) => Some(rate),
+            (Some(bits), None, Some(c)) => Some(format!("{bits}-BIT {c}")),
+            (Some(bits), None, None) => Some(format!("{bits}-BIT")),
+            (None, None, Some(c)) => Some(c.to_string()),
+            (None, None, None) => None,
         }
     }
 
@@ -413,6 +422,7 @@ pub fn poll_snapshot() -> PlayerSnapshot {
         lastfm_pending: crate::lastfm::pending_count(),
         bit_depth: None,
         sample_rate: None,
+        codec: None,
     }
 }
 
@@ -628,6 +638,7 @@ mod tests {
             lastfm_pending: 0,
             bit_depth: None,
             sample_rate: None,
+            codec: None,
         };
         assert!((snap.progress_ratio() - 0.25).abs() < 1e-6);
 
@@ -644,11 +655,17 @@ mod tests {
         assert_eq!(snap.stream_format_label(), None);
         assert!(!snap.is_hires());
 
+        snap.sample_rate = Some(44_100);
+        snap.codec = Some("AAC".into());
+        assert_eq!(snap.stream_format_label().as_deref(), Some("AAC 44.1 kHz"));
+        assert!(!snap.is_hires());
+
         snap.bit_depth = Some(16);
         snap.sample_rate = Some(44_100);
+        snap.codec = Some("FLAC".into());
         assert_eq!(
             snap.stream_format_label().as_deref(),
-            Some("16-BIT / 44.1 kHz")
+            Some("16-BIT / 44.1 kHz FLAC")
         );
         assert!(!snap.is_hires());
 
@@ -656,7 +673,7 @@ mod tests {
         snap.sample_rate = Some(192_000);
         assert_eq!(
             snap.stream_format_label().as_deref(),
-            Some("24-BIT / 192 kHz")
+            Some("24-BIT / 192 kHz FLAC")
         );
         assert!(snap.is_hires());
     }

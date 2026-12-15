@@ -39,6 +39,113 @@ struct FavoriteIdsResponse {
     tracks: Vec<serde_json::Value>,
 }
 
+/// Lenient representation of TIDAL's `/tracks/{id}/playbackinfopostpaywall` response.
+/// Unlike `tidalrs::TrackDashPlaybackInfo`, optional fields like `bitDepth`, `sampleRate`,
+/// `albumPeakAmplitude`, or `audioQuality` casing differences will never fail deserialization.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackInfo {
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    pub manifest_mime_type: String,
+    pub manifest: String,
+}
+
+impl PlaybackInfo {
+    /// Decode the base64-encoded manifest (MPEG-DASH XML or BTS JSON) to UTF-8.
+    pub fn unpack_manifest(&self) -> Result<String> {
+        let raw = decode_base64(&self.manifest)?;
+        String::from_utf8(raw).context("playback manifest is not valid UTF-8")
+    }
+}
+
+/// Minimal pure-Rust standard base64 decoder (ignores ASCII whitespace, handles `=` padding).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            other => bail!("invalid base64 byte: 0x{other:02x}"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch playback manifest (MPEG-DASH HiRes FLAC or BTS FLAC/AAC) directly from TIDAL's
+/// `/tracks/{id}/playbackinfopostpaywall` endpoint using lenient JSON parsing and automatic
+/// 401 token refresh retry.
+pub async fn fetch_playback_info(
+    config: &Config,
+    client: &TidalClient,
+    track_id: u64,
+    quality: tidalrs::AudioQuality,
+) -> Result<PlaybackInfo> {
+    let quality_str = match quality {
+        tidalrs::AudioQuality::HiResLossless => "HI_RES_LOSSLESS",
+        tidalrs::AudioQuality::Lossless => "LOSSLESS",
+        tidalrs::AudioQuality::High => "HIGH",
+        tidalrs::AudioQuality::Low => "LOW",
+    };
+
+    let http = http_client()?;
+
+    for attempt in 0..2 {
+        let stored = auth::load()?.ok_or(CliError::AuthRequired)?;
+        let cc = stored.country_code.as_deref().unwrap_or("US");
+        let url = format!(
+            "{TIDAL_API_BASE}/tracks/{track_id}/playbackinfopostpaywall\
+             ?audioquality={quality_str}&playbackmode=STREAM&assetpresentation=FULL&countryCode={cc}"
+        );
+
+        let resp = http
+            .get(&url)
+            .bearer_auth(&stored.access_token)
+            .header("x-tidal-token", config.client_id())
+            .send()
+            .await
+            .with_context(|| format!("requesting playbackinfo ({quality_str}) for track {track_id}"))?;
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            // Trigger tidalrs's built-in OAuth refresh callback and retry with the new token.
+            let _ = client.track(track_id).await;
+            continue;
+        }
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("reading playbackinfo response body")?;
+        if !status.is_success() {
+            bail!("TIDAL playbackinfo ({quality_str}) returned HTTP {status}: {body}");
+        }
+
+        let info: PlaybackInfo = serde_json::from_str(&body)
+            .with_context(|| format!("parsing TIDAL playbackinfo ({quality_str}) JSON"))?;
+        return Ok(info);
+    }
+
+    bail!("TIDAL playbackinfo ({quality_str}) unauthorized after token refresh")
+}
+
 /// Fetch the full set of track IDs currently in the user's Liked Songs.
 /// Uses TIDAL's lightweight `/favorites/ids` endpoint first and falls back to
 /// `tidalrs::TidalClient::favorite_tracks` if needed.
@@ -1317,5 +1424,21 @@ mod tests {
         assert!(is_user_playlist(&direct[1]));
         assert!(matches_playlist_query(&direct[0], "direct playlist"));
         assert!(!matches_playlist_query(&direct[0], "ambient"));
+    }
+
+    #[test]
+    fn parses_lenient_playback_info_with_missing_optional_fields() {
+        // Missing albumPeakAmplitude, trackPeakAmplitude, manifestHash, and bitDepth
+        let raw = r#"{
+            "audioQuality": "HI_RES_LOSSLESS",
+            "sampleRate": 192000,
+            "manifestMimeType": "application/dash+xml",
+            "manifest": "PE1QRCAvPg=="
+        }"#;
+        let info: PlaybackInfo = serde_json::from_str(raw).expect("lenient parse");
+        assert_eq!(info.bit_depth, None);
+        assert_eq!(info.sample_rate, Some(192_000));
+        assert_eq!(info.manifest_mime_type, "application/dash+xml");
+        assert_eq!(info.unpack_manifest().unwrap(), "<MPD />");
     }
 }

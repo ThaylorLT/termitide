@@ -249,7 +249,7 @@ mod backend {
             ext_hint: Option<&'static str>,
             start_paused: bool,
             volume: u8,
-        ) -> Result<(Option<u32>, u32)>
+        ) -> Result<(Option<u32>, u32, &'static str)>
         where
             R: Read + Seek + Send + Sync + 'static,
         {
@@ -268,13 +268,14 @@ mod backend {
             };
             let bits = source.bits_per_sample();
             let rate = source.sample_rate();
+            let codec = source.codec_name();
             let _ = self.cmd_tx.send(AudioCmd::StartDecoded {
                 generation,
                 source: Box::new(source),
                 start_paused,
                 volume,
             });
-            Ok((bits, rate))
+            Ok((bits, rate, codec))
         }
 
         pub fn pause(&self) {
@@ -338,6 +339,7 @@ struct DaemonState {
     scrobbler: Option<ScrobbleTracker>,
     bit_depth: Option<u32>,
     sample_rate: Option<u32>,
+    codec: Option<String>,
 }
 
 impl DaemonState {
@@ -359,6 +361,7 @@ impl DaemonState {
             scrobbler: None,
             bit_depth: None,
             sample_rate: None,
+            codec: None,
         }
     }
 
@@ -433,6 +436,7 @@ impl DaemonState {
             lastfm_pending: lastfm::pending_count(),
             bit_depth: self.bit_depth,
             sample_rate: self.sample_rate,
+            codec: self.codec.clone(),
         }
     }
 }
@@ -496,6 +500,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
                 s.scrobbler = None;
                 s.bit_depth = None;
                 s.sample_rate = None;
+                s.codec = None;
                 s.audio.stop_track();
                 return;
             };
@@ -508,6 +513,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
             s.scrobbler = None;
             s.bit_depth = None;
             s.sample_rate = None;
+            s.codec = None;
             s.audio.set_generation(generation);
             (
                 generation,
@@ -702,7 +708,7 @@ async fn start_decoded_bytes(
     }
 
     let audio_clone = Arc::clone(audio);
-    let (decoded_bits, decoded_rate) = tokio::task::spawn_blocking(move || {
+    let (decoded_bits, decoded_rate, decoded_codec) = tokio::task::spawn_blocking(move || {
         let cursor = std::io::Cursor::new(bytes);
         audio_clone.start_reader(
             generation,
@@ -724,6 +730,7 @@ async fn start_decoded_bytes(
         } else {
             manifest_rate
         };
+        s.codec = Some(decoded_codec.to_string());
     }
     Ok(())
 }
@@ -753,15 +760,14 @@ async fn resolve_and_decode(
 
     let mut last_err = None;
     for q in candidates {
-        // 1. Primary path: `/tracks/{id}/playbackinfopostpaywall` supports BOTH
-        //    MPEG-DASH HiRes FLAC (up to 24-bit / 192 kHz) and direct BTS FLAC/AAC.
-        match client.track_dash_playback_info(track_id, q).await {
+        // 1. Primary path: `/tracks/{id}/playbackinfopostpaywall` (lenient parser) supports
+        //    both MPEG-DASH HiRes FLAC (up to 24-bit / 192 kHz) and direct BTS FLAC/AAC.
+        match api::fetch_playback_info(config, &client, track_id, q).await {
             Ok(info) => {
-                let manifest_bits = (info.bit_depth > 0).then_some(info.bit_depth);
-                let manifest_rate = (info.sample_rate > 0).then_some(info.sample_rate);
+                let manifest_bits = info.bit_depth.filter(|&b| b > 0);
+                let manifest_rate = info.sample_rate.filter(|&r| r > 0);
                 match info
                     .unpack_manifest()
-                    .map_err(|e| anyhow!("decoding base64 playback manifest: {e}"))
                     .and_then(|txt| {
                         crate::player::dash::parse_manifest(&info.manifest_mime_type, &txt)
                     }) {

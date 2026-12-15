@@ -2,7 +2,11 @@ use anyhow::{anyhow, Context, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{
+    CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC,
+    CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE,
+    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -11,6 +15,25 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
+
+fn codec_label(codec: CodecType) -> &'static str {
+    match codec {
+        CODEC_TYPE_FLAC => "FLAC",
+        CODEC_TYPE_AAC => "AAC",
+        CODEC_TYPE_MP3 => "MP3",
+        CODEC_TYPE_VORBIS => "OGG",
+        CODEC_TYPE_OPUS => "OPUS",
+        CODEC_TYPE_ALAC => "ALAC",
+        c if c == CODEC_TYPE_PCM_S16LE
+            || c == CODEC_TYPE_PCM_S24LE
+            || c == CODEC_TYPE_PCM_S32LE
+            || c == CODEC_TYPE_PCM_F32LE =>
+        {
+            "PCM"
+        }
+        _ => "AUDIO",
+    }
+}
 
 /// `MediaSource` wrapper that preserves `byte_len()` so Symphonia's ISOMP4 (M4A/MP4)
 /// and FLAC demuxers can seek cleanly during initialization and playback.
@@ -55,6 +78,7 @@ pub struct SymphoniaSource {
     track_id: u32,
     spec: SignalSpec,
     bits_per_sample: Option<u32>,
+    codec_name: &'static str,
     buffer: SampleBuffer<f32>,
     sample_idx: usize,
     total_duration: Option<Duration>,
@@ -99,7 +123,10 @@ impl SymphoniaSource {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let bits_per_sample = codec_params.bits_per_sample;
+        let bits_per_sample = codec_params
+            .bits_per_sample
+            .or(codec_params.bits_per_coded_sample);
+        let codec_name = codec_label(codec_params.codec);
         let time_base = codec_params.time_base;
         let total_duration = time_base.zip(codec_params.n_frames).map(|(tb, frames)| {
             let t = tb.calc_time(frames);
@@ -119,6 +146,7 @@ impl SymphoniaSource {
             track_id,
             spec,
             bits_per_sample,
+            codec_name,
             buffer,
             sample_idx: 0,
             total_duration,
@@ -136,6 +164,10 @@ impl SymphoniaSource {
 
     pub fn bits_per_sample(&self) -> Option<u32> {
         self.bits_per_sample
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.codec_name
     }
 
     pub fn total_duration(&self) -> Option<Duration> {
