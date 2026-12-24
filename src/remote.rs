@@ -1330,6 +1330,7 @@ async fn handle_http_connection(
                     "bit_depth": snap.bit_depth,
                     "sample_rate": snap.sample_rate,
                     "codec": snap.codec,
+                    "bitrate_kbps": snap.bitrate_kbps,
                     "format_label": snap.stream_format_label(),
                     "is_hires": snap.is_hires(),
                 }),

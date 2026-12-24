@@ -82,6 +82,17 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         None => Span::styled(" ○ Not logged in ", Style::default().fg(Color::Yellow)),
     };
 
+    let quality_span = if let Some(active) = app.player.stream_format_label() {
+        let color = if app.player.is_hires() {
+            Color::Yellow
+        } else {
+            ACCENT
+        };
+        Span::styled(active, Style::default().fg(color))
+    } else {
+        Span::styled(app.quality_label, Style::default().fg(ACCENT))
+    };
+
     let header_line = Line::from(vec![
         Span::styled(
             concat!(" ◆ TERMITIDE v", env!("CARGO_PKG_VERSION"), " "),
@@ -98,7 +109,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("   │  "),
-        Span::styled(app.quality_label, Style::default().fg(ACCENT)),
+        quality_span,
         Span::raw("  │ "),
         user_badge,
     ]);
@@ -716,6 +727,7 @@ mod tests {
             bit_depth: Some(24),
             sample_rate: Some(192_000),
             codec: Some("FLAC".into()),
+            bitrate_kbps: Some(5400),
         };
         app.lyrics = LyricsState::Loaded(LyricsData {
             track_id: 16025251,
@@ -729,7 +741,7 @@ mod tests {
         let liked_screen = render_to_string(&app, 110, 32);
         assert!(liked_screen.contains("Windowlicker"));
         assert!(liked_screen.contains("Aphex Twin"));
-        assert!(liked_screen.contains("24-BIT / 192 kHz FLAC"));
+        assert!(liked_screen.contains("24-BIT / 192 kHz FLAC · 5.4 Mbps"));
         assert!(liked_screen.contains("Next Up"));
         assert!(liked_screen.contains("Xtal"));
         assert!(liked_screen.contains("IN LIKED SONGS"));

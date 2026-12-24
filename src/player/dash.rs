@@ -198,6 +198,39 @@ fn render_media_template(template: &str, number: u64) -> String {
     template.to_string()
 }
 
+/// Rank a DASH `codecs` attribute by decoder support & quality preference so we always
+/// prefer lossless (`flac`, `alac`) over lossy (`mp4a`, `mp3`, `opus`, `vorbis`) and
+/// deprioritize unsupported spatial/proprietary codecs (`ec-3`, `ac-4`, `ac-3`, `mqa`).
+fn codec_priority(codecs: Option<&str>) -> u8 {
+    let Some(raw) = codecs else {
+        return 1;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return 1;
+    }
+    if lower.contains("flac") || lower.contains("alac") {
+        3
+    } else if lower.contains("ec-3")
+        || lower.contains("ac-4")
+        || lower.contains("ac-3")
+        || lower.contains("mqa")
+        || lower.contains("dtsc")
+        || lower.contains("dtsx")
+    {
+        0
+    } else if lower.contains("mp4a")
+        || lower.contains("aac")
+        || lower.contains("mp3")
+        || lower.contains("vorbis")
+        || lower.contains("opus")
+    {
+        2
+    } else {
+        1
+    }
+}
+
 fn parse_dash_mpd(mpd: &str) -> Result<ParsedManifest> {
     let global_base_url = extract_tag_text(mpd, "BaseURL");
     let mpd_duration_secs = mpd
@@ -206,44 +239,102 @@ fn parse_dash_mpd(mpd: &str) -> Result<ParsedManifest> {
         .and_then(|tag| extract_attr(tag, "mediaPresentationDuration"))
         .and_then(|d| parse_iso8601_duration_secs(&d));
 
-    // Collect all `<Representation ...>...</Representation>` blocks and pick highest bandwidth.
-    let mut reps: Vec<(u64, &str, &str)> = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel) = mpd[cursor..].find("<Representation") {
-        let abs = cursor + rel;
+    // Split into `<AdaptationSet ...>...</AdaptationSet>` scopes so `<SegmentTemplate>`,
+    // `<BaseURL>`, and `codecs` inherited from an AdaptationSet stay bound to the right one.
+    let mut adaptation_sets: Vec<(&str, &str)> = Vec::new();
+    let mut as_cursor = 0usize;
+    while as_cursor < mpd.len() {
+        let Some(rel) = mpd[as_cursor..].find("<AdaptationSet") else {
+            break;
+        };
+        let abs = as_cursor + rel;
         let Some(tag_end_rel) = mpd[abs..].find('>') else {
             break;
         };
-        let open_tag = &mpd[abs..abs + tag_end_rel + 1];
-        let close_pos = mpd[abs + tag_end_rel + 1..]
-            .find("</Representation>")
-            .map(|off| abs + tag_end_rel + 1 + off)
-            .unwrap_or(mpd.len());
-        let body = &mpd[abs..close_pos];
-        let bw = extract_attr(open_tag, "bandwidth")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        reps.push((bw, open_tag, body));
-        cursor = close_pos.saturating_add(1);
+        let open_end = abs + tag_end_rel + 1;
+        let open_tag = &mpd[abs..open_end];
+        let close_pos = if open_tag.ends_with("/>") {
+            open_end
+        } else {
+            mpd[open_end..]
+                .find("</AdaptationSet>")
+                .map(|off| open_end + off)
+                .unwrap_or(mpd.len())
+        };
+        adaptation_sets.push((open_tag, &mpd[abs..close_pos]));
+        as_cursor = close_pos.saturating_add(1);
+    }
+    if adaptation_sets.is_empty() {
+        adaptation_sets.push(("", mpd));
     }
 
-    // Sort descending by bandwidth so we pick the highest-bitrate representation.
-    reps.sort_by(|a, b| b.0.cmp(&a.0));
+    // Collect all `<Representation>` blocks across all AdaptationSets with their parent scope.
+    // Tuple: (codec_prio, bandwidth, open_tag, rep_body, parent_as_tag, parent_as_body)
+    let mut reps: Vec<(u8, u64, &str, &str, &str, &str)> = Vec::new();
+    for (as_tag, as_body) in &adaptation_sets {
+        let as_codecs = extract_attr(as_tag, "codecs");
+        let mut cursor = 0usize;
+        while cursor < as_body.len() {
+            let Some(rel) = as_body[cursor..].find("<Representation") else {
+                break;
+            };
+            let abs = cursor + rel;
+            let Some(tag_end_rel) = as_body[abs..].find('>') else {
+                break;
+            };
+            let open_end = abs + tag_end_rel + 1;
+            let open_tag = &as_body[abs..open_end];
+            let close_pos = if open_tag.ends_with("/>") {
+                open_end
+            } else {
+                as_body[open_end..]
+                    .find("</Representation>")
+                    .map(|off| open_end + off)
+                    .unwrap_or(as_body.len())
+            };
+            let body = &as_body[abs..close_pos];
+            let bw = extract_attr(open_tag, "bandwidth")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let rep_codec = extract_attr(open_tag, "codecs").or_else(|| as_codecs.clone());
+            let prio = codec_priority(rep_codec.as_deref());
+            reps.push((prio, bw, open_tag, body, as_tag, as_body));
+            cursor = close_pos.saturating_add(1);
+        }
+    }
 
-    // If a Representation has its own SegmentTemplate, use it; otherwise fall back to MPD-level.
-    let (rep_tag, rep_body, bw) = reps
+    // Sort descending by (codec_priority, bandwidth) so supported lossless FLAC always wins
+    // over unsupported spatial codecs or lower-bitrate AAC.
+    reps.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+
+    let (rep_tag, rep_body, bw, parent_as_tag, parent_as_body) = reps
         .first()
-        .map(|&(bw, tag, body)| (Some(tag), body, (bw > 0).then_some(bw)))
-        .unwrap_or((None, mpd, None));
+        .map(|&(_, bw, tag, body, as_tag, as_body)| {
+            (
+                Some(tag),
+                body,
+                (bw > 0).then_some(bw),
+                as_tag,
+                as_body,
+            )
+        })
+        .unwrap_or((None, mpd, None, "", mpd));
 
-    let codec = rep_tag.and_then(|t| extract_attr(t, "codecs"));
+    let codec = rep_tag
+        .and_then(|t| extract_attr(t, "codecs"))
+        .or_else(|| extract_attr(parent_as_tag, "codecs"));
     let sample_rate = rep_tag
         .and_then(|t| extract_attr(t, "audioSamplingRate"))
+        .or_else(|| extract_attr(parent_as_tag, "audioSamplingRate"))
         .and_then(|v| v.parse::<u32>().ok());
-    let rep_base_url = extract_tag_text(rep_body, "BaseURL").or(global_base_url);
+    let rep_base_url = extract_tag_text(rep_body, "BaseURL")
+        .or_else(|| extract_tag_text(parent_as_body, "BaseURL"))
+        .or(global_base_url);
 
     let tmpl_scope = if rep_body.contains("<SegmentTemplate") {
         rep_body
+    } else if parent_as_body.contains("<SegmentTemplate") {
+        parent_as_body
     } else {
         mpd
     };
@@ -402,6 +493,44 @@ mod tests {
                 assert_eq!(segment_urls.len(), 2);
                 assert_eq!(sample_rate, Some(192000));
                 assert_eq!(bandwidth, Some(6400000));
+            }
+            _ => panic!("expected DashSegments"),
+        }
+    }
+
+    #[test]
+    fn prefers_flac_over_higher_bandwidth_unsupported_codec_and_scopes_adaptation_set() {
+        let mpd = r#"<MPD mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="audio/mp4" codecs="ec-3">
+      <SegmentTemplate initialization="https://cdn/atmos/init.mp4" media="https://cdn/atmos/$Number$.mp4" startNumber="1">
+        <SegmentTimeline><S d="1000"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="atmos" bandwidth="9000000" audioSamplingRate="48000"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" codecs="flac">
+      <SegmentTemplate initialization="https://cdn/flac/init.mp4" media="https://cdn/flac/$Number$.mp4" startNumber="1">
+        <SegmentTimeline><S d="1000" r="2"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="flac" bandwidth="5200000" audioSamplingRate="96000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let parsed = parse_manifest("application/dash+xml", mpd).unwrap();
+        match parsed {
+            ParsedManifest::DashSegments {
+                init_url,
+                segment_urls,
+                codec,
+                sample_rate,
+                bandwidth,
+            } => {
+                assert_eq!(init_url, "https://cdn/flac/init.mp4");
+                assert_eq!(segment_urls.len(), 3);
+                assert_eq!(codec.as_deref(), Some("flac"));
+                assert_eq!(sample_rate, Some(96000));
+                assert_eq!(bandwidth, Some(5200000));
             }
             _ => panic!("expected DashSegments"),
         }

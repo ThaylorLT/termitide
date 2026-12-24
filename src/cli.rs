@@ -11,7 +11,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Streaming quality (defaults to config value or lossless)
+    /// Streaming quality (defaults to config value or max)
     #[arg(long, global = true, value_enum)]
     pub quality: Option<Quality>,
 

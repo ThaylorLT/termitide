@@ -40,6 +40,8 @@ pub struct PlayerSnapshot {
     pub sample_rate: Option<u32>,
     #[serde(default)]
     pub codec: Option<String>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
 }
 
 impl Default for PlayerSnapshot {
@@ -61,6 +63,7 @@ impl Default for PlayerSnapshot {
             bit_depth: None,
             sample_rate: None,
             codec: None,
+            bitrate_kbps: None,
         }
     }
 }
@@ -74,13 +77,23 @@ impl PlayerSnapshot {
         self.queue_index.and_then(|i| self.queue.get(i + 1))
     }
 
-    /// Returns `true` when the active stream is Hi-Res (>= 24-bit or > 48 kHz).
+    /// Returns `true` when the active stream is lossless (`FLAC`, `ALAC`, `PCM`, or unknown
+    /// with a known bit depth) AND Hi-Res (`>= 24-bit` or `> 48 kHz`).
     pub fn is_hires(&self) -> bool {
-        self.bit_depth.is_some_and(|b| b >= 24) || self.sample_rate.is_some_and(|r| r > 48_000)
+        let is_lossless_codec = match self.codec.as_deref() {
+            Some(c) => matches!(
+                c.to_ascii_uppercase().as_str(),
+                "FLAC" | "ALAC" | "PCM"
+            ),
+            None => self.bit_depth.is_some(),
+        };
+        is_lossless_codec
+            && (self.bit_depth.is_some_and(|b| b >= 24)
+                || self.sample_rate.is_some_and(|r| r > 48_000))
     }
 
-    /// Human-readable active stream format (e.g. `"24-BIT / 192 kHz FLAC"`,
-    /// `"16-BIT / 44.1 kHz FLAC"`, or `"AAC 44.1 kHz"`).
+    /// Human-readable active stream format (e.g. `"24-BIT / 192 kHz FLAC · 5.4 Mbps"`,
+    /// `"16-BIT / 44.1 kHz FLAC · 912 kbps"`, or `"AAC 44.1 kHz · 320 kbps"`).
     pub fn stream_format_label(&self) -> Option<String> {
         let rate_str = self.sample_rate.map(|hz| {
             if hz % 1000 == 0 {
@@ -91,7 +104,7 @@ impl PlayerSnapshot {
             }
         });
         let codec = self.codec.as_deref().filter(|c| !c.is_empty());
-        match (self.bit_depth, rate_str, codec) {
+        let base = match (self.bit_depth, rate_str, codec) {
             (Some(bits), Some(rate), Some(c)) => Some(format!("{bits}-BIT / {rate} {c}")),
             (Some(bits), Some(rate), None) => Some(format!("{bits}-BIT / {rate}")),
             (None, Some(rate), Some(c)) => Some(format!("{c} {rate}")),
@@ -100,6 +113,17 @@ impl PlayerSnapshot {
             (Some(bits), None, None) => Some(format!("{bits}-BIT")),
             (None, None, Some(c)) => Some(c.to_string()),
             (None, None, None) => None,
+        }?;
+
+        if let Some(kbps) = self.bitrate_kbps.filter(|&b| b > 0) {
+            let br = if kbps >= 1000 {
+                format!("{:.1} Mbps", kbps as f64 / 1000.0)
+            } else {
+                format!("{kbps} kbps")
+            };
+            Some(format!("{base} · {br}"))
+        } else {
+            Some(base)
         }
     }
 
@@ -423,6 +447,7 @@ pub fn poll_snapshot() -> PlayerSnapshot {
         bit_depth: None,
         sample_rate: None,
         codec: None,
+        bitrate_kbps: None,
     }
 }
 
@@ -639,6 +664,7 @@ mod tests {
             bit_depth: None,
             sample_rate: None,
             codec: None,
+            bitrate_kbps: None,
         };
         assert!((snap.progress_ratio() - 0.25).abs() < 1e-6);
 
@@ -655,25 +681,45 @@ mod tests {
         assert_eq!(snap.stream_format_label(), None);
         assert!(!snap.is_hires());
 
+        // Lossy LOW (96 kbps AAC) vs HIGH (320 kbps AAC) are clearly distinguishable
         snap.sample_rate = Some(44_100);
         snap.codec = Some("AAC".into());
-        assert_eq!(snap.stream_format_label().as_deref(), Some("AAC 44.1 kHz"));
-        assert!(!snap.is_hires());
-
-        snap.bit_depth = Some(16);
-        snap.sample_rate = Some(44_100);
-        snap.codec = Some("FLAC".into());
+        snap.bitrate_kbps = Some(96);
         assert_eq!(
             snap.stream_format_label().as_deref(),
-            Some("16-BIT / 44.1 kHz FLAC")
+            Some("AAC 44.1 kHz · 96 kbps")
         );
         assert!(!snap.is_hires());
 
-        snap.bit_depth = Some(24);
-        snap.sample_rate = Some(192_000);
+        snap.bitrate_kbps = Some(320);
         assert_eq!(
             snap.stream_format_label().as_deref(),
-            Some("24-BIT / 192 kHz FLAC")
+            Some("AAC 44.1 kHz · 320 kbps")
+        );
+        assert!(!snap.is_hires());
+
+        // Even > 48 kHz lossy AAC must NOT be classified as Hi-Res
+        snap.sample_rate = Some(96_000);
+        assert!(!snap.is_hires());
+
+        // Standard CD Lossless FLAC
+        snap.bit_depth = Some(16);
+        snap.sample_rate = Some(44_100);
+        snap.codec = Some("FLAC".into());
+        snap.bitrate_kbps = Some(912);
+        assert_eq!(
+            snap.stream_format_label().as_deref(),
+            Some("16-BIT / 44.1 kHz FLAC · 912 kbps")
+        );
+        assert!(!snap.is_hires());
+
+        // Hi-Res 24-bit / 192 kHz FLAC
+        snap.bit_depth = Some(24);
+        snap.sample_rate = Some(192_000);
+        snap.bitrate_kbps = Some(5400);
+        assert_eq!(
+            snap.stream_format_label().as_deref(),
+            Some("24-BIT / 192 kHz FLAC · 5.4 Mbps")
         );
         assert!(snap.is_hires());
     }

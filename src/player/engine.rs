@@ -249,7 +249,7 @@ mod backend {
             ext_hint: Option<&'static str>,
             start_paused: bool,
             volume: u8,
-        ) -> Result<(Option<u32>, u32, &'static str)>
+        ) -> Result<(Option<u32>, u32, &'static str, Option<Duration>)>
         where
             R: Read + Seek + Send + Sync + 'static,
         {
@@ -269,13 +269,14 @@ mod backend {
             let bits = source.bits_per_sample();
             let rate = source.sample_rate();
             let codec = source.codec_name();
+            let duration = source.total_duration();
             let _ = self.cmd_tx.send(AudioCmd::StartDecoded {
                 generation,
                 source: Box::new(source),
                 start_paused,
                 volume,
             });
-            Ok((bits, rate, codec))
+            Ok((bits, rate, codec, duration))
         }
 
         pub fn pause(&self) {
@@ -340,6 +341,7 @@ struct DaemonState {
     bit_depth: Option<u32>,
     sample_rate: Option<u32>,
     codec: Option<String>,
+    bitrate_kbps: Option<u32>,
 }
 
 impl DaemonState {
@@ -362,6 +364,7 @@ impl DaemonState {
             bit_depth: None,
             sample_rate: None,
             codec: None,
+            bitrate_kbps: None,
         }
     }
 
@@ -437,6 +440,7 @@ impl DaemonState {
             bit_depth: self.bit_depth,
             sample_rate: self.sample_rate,
             codec: self.codec.clone(),
+            bitrate_kbps: self.bitrate_kbps,
         }
     }
 }
@@ -501,6 +505,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
                 s.bit_depth = None;
                 s.sample_rate = None;
                 s.codec = None;
+                s.bitrate_kbps = None;
                 s.audio.stop_track();
                 return;
             };
@@ -514,6 +519,7 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
             s.bit_depth = None;
             s.sample_rate = None;
             s.codec = None;
+            s.bitrate_kbps = None;
             s.audio.set_generation(generation);
             (
                 generation,
@@ -524,8 +530,16 @@ fn spawn_load_track(state: Arc<Mutex<DaemonState>>, index: usize) {
             )
         };
 
-        let result =
-            resolve_and_decode(&config, track.track_id, quality, generation, &state, audio).await;
+        let result = resolve_and_decode(
+            &config,
+            track.track_id,
+            track.duration,
+            quality,
+            generation,
+            &state,
+            audio,
+        )
+        .await;
 
         let mut s = state.lock().await;
         if s.generation != generation {
@@ -694,11 +708,14 @@ async fn start_decoded_bytes(
     ext_hint: Option<&'static str>,
     manifest_bits: Option<u32>,
     manifest_rate: Option<u32>,
+    manifest_bandwidth_bps: Option<u64>,
+    track_duration_secs: u32,
     generation: u64,
     state: &Arc<Mutex<DaemonState>>,
     audio: &Arc<backend::AudioHandle>,
 ) -> Result<()> {
-    let byte_len = Some(bytes.len() as u64);
+    let total_bytes = bytes.len() as u64;
+    let byte_len = Some(total_bytes);
     let (start_paused, volume, stale) = {
         let s = state.lock().await;
         (s.paused, s.volume, s.generation != generation)
@@ -708,19 +725,35 @@ async fn start_decoded_bytes(
     }
 
     let audio_clone = Arc::clone(audio);
-    let (decoded_bits, decoded_rate, decoded_codec) = tokio::task::spawn_blocking(move || {
-        let cursor = std::io::Cursor::new(bytes);
-        audio_clone.start_reader(
-            generation,
-            cursor,
-            byte_len,
-            ext_hint,
-            start_paused,
-            volume,
-        )
-    })
-    .await
-    .map_err(|e| anyhow!("decode worker error: {e}"))??;
+    let (decoded_bits, decoded_rate, decoded_codec, decoded_duration) =
+        tokio::task::spawn_blocking(move || {
+            let cursor = std::io::Cursor::new(bytes);
+            audio_clone.start_reader(
+                generation,
+                cursor,
+                byte_len,
+                ext_hint,
+                start_paused,
+                volume,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("decode worker error: {e}"))??;
+
+    // Compute true average stream bitrate (kbps) from exact downloaded bytes / duration,
+    // falling back to the DASH manifest's nominal bandwidth attribute if duration is unknown.
+    let dur_secs = decoded_duration
+        .map(|d| d.as_secs_f64())
+        .filter(|&s| s >= 1.0)
+        .or_else(|| (track_duration_secs > 0).then_some(track_duration_secs as f64));
+    let computed_kbps = dur_secs
+        .map(|secs| ((total_bytes as f64 * 8.0) / secs / 1000.0).round() as u32)
+        .filter(|&k| k > 0)
+        .or_else(|| {
+            manifest_bandwidth_bps
+                .map(|bps| (bps / 1000) as u32)
+                .filter(|&k| k > 0)
+        });
 
     let mut s = state.lock().await;
     if s.generation == generation {
@@ -731,6 +764,7 @@ async fn start_decoded_bytes(
             manifest_rate
         };
         s.codec = Some(decoded_codec.to_string());
+        s.bitrate_kbps = computed_kbps;
     }
     Ok(())
 }
@@ -738,6 +772,7 @@ async fn start_decoded_bytes(
 async fn resolve_and_decode(
     config: &Config,
     track_id: u64,
+    track_duration_secs: u32,
     preferred_quality: AudioQuality,
     generation: u64,
     state: &Arc<Mutex<DaemonState>>,
@@ -764,6 +799,20 @@ async fn resolve_and_decode(
         //    both MPEG-DASH HiRes FLAC (up to 24-bit / 192 kHz) and direct BTS FLAC/AAC.
         match api::fetch_playback_info(config, &client, track_id, q).await {
             Ok(info) => {
+                // Guard against silent downgrade: if we requested HI_RES_LOSSLESS and TIDAL
+                // silently returned a lossy tier (HIGH/LOW AAC), try LOSSLESS (16-bit FLAC)
+                // next before settling for lossy audio!
+                if q == AudioQuality::HiResLossless {
+                    if let Some(returned @ (AudioQuality::High | AudioQuality::Low)) =
+                        info.quality_tier()
+                    {
+                        log_daemon_error(&format!(
+                            "track={track_id} HI_RES_LOSSLESS silently downgraded to {returned:?}; trying LOSSLESS FLAC first"
+                        ));
+                        continue;
+                    }
+                }
+
                 let manifest_bits = info.bit_depth.filter(|&b| b > 0);
                 let manifest_rate = info.sample_rate.filter(|&r| r > 0);
                 match info
@@ -775,6 +824,7 @@ async fn resolve_and_decode(
                         init_url,
                         segment_urls,
                         sample_rate,
+                        bandwidth,
                         ..
                     }) => {
                         match download_dash_audio_bytes(&init_url, &segment_urls, generation, state)
@@ -788,6 +838,8 @@ async fn resolve_and_decode(
                                     ext,
                                     manifest_bits,
                                     manifest_rate.or(sample_rate),
+                                    bandwidth,
+                                    track_duration_secs,
                                     generation,
                                     state,
                                     &audio,
@@ -820,6 +872,8 @@ async fn resolve_and_decode(
                                         ext,
                                         manifest_bits,
                                         manifest_rate,
+                                        None,
+                                        track_duration_secs,
                                         generation,
                                         state,
                                         &audio,
@@ -875,8 +929,18 @@ async fn resolve_and_decode(
                 };
 
                 let ext_hint = decoder::detect_extension_hint(&primary_url, &bytes);
-                match start_decoded_bytes(bytes, ext_hint, None, None, generation, state, &audio)
-                    .await
+                match start_decoded_bytes(
+                    bytes,
+                    ext_hint,
+                    None,
+                    None,
+                    None,
+                    track_duration_secs,
+                    generation,
+                    state,
+                    &audio,
+                )
+                .await
                 {
                     Ok(()) => return Ok(()),
                     Err(e) => {

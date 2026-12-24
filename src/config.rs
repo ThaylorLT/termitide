@@ -146,7 +146,9 @@ pub fn parse_quality(raw: &str) -> tidalrs::AudioQuality {
     match raw.to_ascii_lowercase().as_str() {
         "low" => tidalrs::AudioQuality::Low,
         "high" => tidalrs::AudioQuality::High,
-        "max" | "hires" | "hi_res_lossless" => tidalrs::AudioQuality::HiResLossless,
+        "max" | "hires" | "hi_res_lossless" | "hires_lossless" => {
+            tidalrs::AudioQuality::HiResLossless
+        }
         _ => tidalrs::AudioQuality::Lossless,
     }
 }

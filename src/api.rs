@@ -46,6 +46,8 @@ struct FavoriteIdsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackInfo {
     #[serde(default)]
+    pub audio_quality: Option<String>,
+    #[serde(default)]
     pub bit_depth: Option<u32>,
     #[serde(default)]
     pub sample_rate: Option<u32>,
@@ -54,6 +56,18 @@ pub struct PlaybackInfo {
 }
 
 impl PlaybackInfo {
+    /// Parse the actual quality tier returned by TIDAL (which may be lower than requested).
+    pub fn quality_tier(&self) -> Option<tidalrs::AudioQuality> {
+        let q = self.audio_quality.as_deref()?.trim().to_ascii_uppercase();
+        match q.as_str() {
+            "HI_RES_LOSSLESS" | "HIRES_LOSSLESS" => Some(tidalrs::AudioQuality::HiResLossless),
+            "LOSSLESS" => Some(tidalrs::AudioQuality::Lossless),
+            "HIGH" => Some(tidalrs::AudioQuality::High),
+            "LOW" => Some(tidalrs::AudioQuality::Low),
+            _ => None,
+        }
+    }
+
     /// Decode the base64-encoded manifest (MPEG-DASH XML or BTS JSON) to UTF-8.
     pub fn unpack_manifest(&self) -> Result<String> {
         let raw = decode_base64(&self.manifest)?;
