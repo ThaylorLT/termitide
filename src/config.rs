@@ -2,10 +2,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-// Device-flow credentials of a TIDAL client with streaming entitlements.
-// Same publicly known pair shipped by python-tidal / TidalCLI; override via env or config.
-const DEFAULT_CLIENT_ID: &str = "fX2JxdmntZWK0ixT";
-const DEFAULT_CLIENT_SECRET: &str = "1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=";
+// Device-flow credentials of a TIDAL Limited Input Device client with FLAC & Hi-Res FLAC
+// streaming entitlements (override via TIDAL_CLIENT_ID / TIDAL_CLIENT_SECRET or config.json).
+const DEFAULT_CLIENT_ID: &str = "4N3n6Q1x95LL5K7p";
+const DEFAULT_CLIENT_SECRET: &str = "oKOXfJW371cX6xaZ0PyhgGNBdNLlBZd4AKKYougMjik=";
 
 // Built-in Last.fm application credentials for termitide scrobbling;
 // override via LASTFM_API_KEY / LASTFM_API_SECRET env vars, config.json, or CLI flags.
